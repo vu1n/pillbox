@@ -123,7 +123,7 @@ ARG CODEX_VERSION=0.172.0
 # renovate: datasource=npm depName=@opencode/cli
 ARG OPENCODE_VERSION=2.4.1
 # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
-ARG PI_VERSION=1.6.0
+ARG PI_VERSION=1.6.1
 # Prime publishes a stable channel and checksummed native release archives.
 ARG PRIME_AGENT_VERSION=0.10.5
 # Cursor Agent CLI — no Renovate datasource; lab version string from

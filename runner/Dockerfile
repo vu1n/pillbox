@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Runner image for pillbox sandboxes.
 #
 # Seven agent harnesses preinstalled at known paths:
@@ -65,7 +65,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --profile runner --locked --no-default-features && cp target/runner/pillbox /pillbox
 
 # ---- runtime stage -----------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false

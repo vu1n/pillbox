@@ -12,6 +12,7 @@ entry:
   - "cloudflare-spike/src/execution_service.ts:ExecutionService"
   - "cloudflare-spike/src/execution_store.ts"
 tests:
+  - "src/sandbox/managed.rs:mcp_is_refused_before_managed_state_or_external_access"
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_rejects_same_session_without_cross_session_contention"
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_releases_while_an_inherited_descriptor_stays_open"
   - "cloudflare-spike/execution_service.test.ts:exact retry does not resample"
@@ -50,3 +51,5 @@ From `cloudflare-spike/`, run `npm ci`, `npm test`, `npx tsc --noEmit` and `npm 
 - No custom Pillbox Durable Object, remote event log or collaboration/replay broker is implemented. Collaboration belongs to the calling controller.
 - The optional DigitalOcean adapter does not imply automatic cross-provider retry. Exact identity and no-resampling still apply.
 - No burn-in harness exists; a preview deployment needs a new Pillbox-recorded burn-in, and passing local tests does not authorize deployment.
+- `--mcp` and `--mcp-token` are refused on managed runs as a usage error, before any session, snapshot or credential state is written: managed execution has no MCP wiring, and they must never be silently ignored.
+- A managed session's handle is its record's `Substrate::Managed` (`src/sandbox/substrate.rs`), not JSON in `sandbox_id`; handle fields a newer pillbox wrote are kept in `ManagedHandle::extra` so a rewrite never drops them.

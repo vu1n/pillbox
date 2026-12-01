@@ -227,7 +227,7 @@ impl ManagedBackend {
         )?;
 
         // 5. Build + persist the Session record. The record holds the Worker origin +
-        //    execution session id + (later) the result handle — NEVER the creds or password,
+        //    execution session id — NEVER the creds or password,
         //    which are re-resolved from env via `workspace()` on every run.
         let handle = ManagedHandle {
             extra: Default::default(),
@@ -240,10 +240,9 @@ impl ManagedBackend {
             pty_pid: 0,
             agent_id: supported.spec.id().to_string(),
             started_at: crate::session::now_rfc3339(),
-            attached_pid: None,
             // The base the agent forked from — the snapshot the DO restored.
             base_snapshot: Some(snapshot.as_str().to_string()),
-            result_snapshot: None,
+            legacy_result_snapshot: None,
             expires_at: opts.ttl_seconds.map(crate::session::expires_at_from_ttl),
             // The container mounts the restored tree at `/workspace`.
             guest_cwd: crate::agents::GUEST_WORKSPACE.to_string(),
@@ -272,8 +271,8 @@ impl ManagedBackend {
         // 6. Drive the exact invocation prepared before provisioning.
         live.send(resolved, initial_input.as_bytes())?;
 
-        // 7. Snapshot `/workspace` back to R2; record the handle so
-        //    `session pull <id>` can rehydrate the result.
+        // 7. Snapshot `/workspace` back to R2; record the handle on the run's
+        //    terminal event so `session pull <id>` can rehydrate the result.
         let finalize_creds = r2_scope::scope_for_transfer(s3)?;
         let result_snapshot = workspace_xfer::finalize(
             &endpoint,
@@ -297,11 +296,21 @@ impl ManagedBackend {
             )
             .into());
         }
-        let mut finished = session;
-        finished.result_snapshot = Some(result_snapshot);
-        session::write(resolved, &finished)?;
+        crate::events::record_session_end(
+            resolved,
+            crate::events::EventType::SessionCompleted {
+                exit_code: None,
+                trace_path: None,
+                result_snapshot: Some(result_snapshot.clone()),
+            },
+            &session.id,
+            Some(&session),
+        )?;
 
-        Ok(Started::ManagedFinished(finished))
+        Ok(Started::ManagedFinished {
+            session,
+            result_snapshot,
+        })
     }
 }
 
@@ -1812,9 +1821,8 @@ mod tests {
             pty_pid: 0,
             agent_id: "opencode".into(),
             started_at: crate::session::now_rfc3339(),
-            attached_pid: None,
             base_snapshot: Some("snap-base".into()),
-            result_snapshot: Some("snap-result".into()),
+            legacy_result_snapshot: None,
             expires_at: None,
             guest_cwd: crate::agents::GUEST_WORKSPACE.to_string(),
             substrate: Substrate::Managed(handle),
@@ -1828,7 +1836,11 @@ mod tests {
         // Serialize both the on-disk (TOML) and JSON forms; neither may leak the
         // R2 access/secret keys or the repo password used during provisioning.
         let toml = toml::to_string(&session).unwrap();
-        let json = serde_json::to_string(&session.to_json_value()).unwrap();
+        let json = serde_json::to_string(&session.to_json_value(&crate::session::RunFacts {
+            attached_pid: None,
+            result_snapshot: Some("snap-result".into()),
+        }))
+        .unwrap();
         for blob in [&toml, &json] {
             for secret in [
                 "AKIA-secret-access",
@@ -1843,6 +1855,6 @@ mod tests {
         }
         // Positive: it DOES carry the non-secret correlation handles.
         assert!(toml.contains("sess-do"));
-        assert!(toml.contains("snap-result"));
+        assert!(json.contains("snap-result"));
     }
 }

@@ -48,7 +48,14 @@ impl SessionOps for LiveSessions {
 
     fn pull(&self, resolved: &Pillbox, id: &str, to: &Path) -> Result<()> {
         let session = crate::session::resolve(resolved, id)?;
-        crate::commands::session::rehydrate_result(resolved, &session, to, "dispatch")?;
+        let result = crate::session::result_snapshot_of(resolved, &session)?;
+        crate::commands::session::rehydrate_result(
+            &session,
+            result.as_deref(),
+            resolved,
+            to,
+            "dispatch",
+        )?;
         Ok(())
     }
 }

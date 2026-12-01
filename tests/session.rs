@@ -21,8 +21,8 @@ fn plant_session(home: &std::path::Path, id: &str, label: Option<&str>) {
     plant_session_with_attached(home, id, label, None);
 }
 
-/// Like [`plant_session`] but also stamps an `attached_pid` so detach-
-/// path tests can hit the SIGTERM branch.
+/// Like [`plant_session`] but also stamps the `attached_pid` field records
+/// carried before the attach lease, which a reader must ignore.
 fn plant_session_with_attached(
     home: &std::path::Path,
     id: &str,
@@ -225,16 +225,19 @@ fn session_done_failed_carries_reason_and_exit_code() {
 }
 
 #[test]
-fn session_done_persists_result_snapshot_on_record() {
-    // When `--result-snapshot HANDLE` is passed AND the session
-    // record exists, the record is mutated so future `session pull`
-    // / `session info` can find the snapshot. Stub-mode (no record)
-    // skips the persist — covered by the next test.
+fn session_done_records_the_result_snapshot_on_its_terminal_event() {
+    // `--result-snapshot HANDLE` lands on the terminal lifecycle event,
+    // where `session pull` / `session info` find it. The record itself is
+    // written once, at launch, and never rewritten.
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let out = run(home.path(), cwd.path(), &["init"]);
     assert_ok(&out, "init");
     plant_session(home.path(), "abcdef333333", None);
+    let record = home
+        .path()
+        .join(".pillbox/global/sessions/abcdef333333.toml");
+    let written = fs::read(&record).unwrap();
 
     let out = run(
         home.path(),
@@ -267,6 +270,11 @@ fn session_done_persists_result_snapshot_on_record() {
     let last_line = body.lines().last().expect("at least one event");
     let event: serde_json::Value = serde_json::from_str(last_line).expect("json");
     assert_eq!(event["result_snapshot"], "snap-deadbeef");
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        written,
+        "the record was rewritten"
+    );
 }
 
 #[test]
@@ -432,18 +440,38 @@ fn detach_already_detached_is_noop() {
     assert!(stdout.contains("already detached"), "got: {stdout}");
 }
 
+/// Hold session `id`'s attach lease from this test process, naming `pid` in
+/// it, as an attached pillbox would. Released when the file drops.
+fn hold_attach_lease(home: &std::path::Path, id: &str, pid: i64) -> fs::File {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let dir = home.join(".pillbox/global/sessions").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(dir.join("attach.lock"))
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    write!(file, "{pid}").unwrap();
+    file
+}
+
 #[test]
 fn detach_refuses_reserved_pids() {
-    // A hand-edited (or post-crash, recycled) session record with
-    // attached_pid = 1 must not result in SIGTERM(1) — init/launchd
-    // is never a pillbox we own. Same goes for pid 0 (process group
-    // broadcast) and any value <= 1.
+    // The lease file's content is user-writable: a lease naming pid 0 or 1
+    // must not result in SIGTERM to a process group or init/launchd.
     for bad_pid in [0_i64, 1_i64] {
         let home = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         let out = run(home.path(), cwd.path(), &["init"]);
         assert_ok(&out, "init");
-        plant_session_with_attached(home.path(), "abcdef111111", None, Some(bad_pid));
+        plant_session(home.path(), "abcdef111111", None);
+        let _lease = hold_attach_lease(home.path(), "abcdef111111", bad_pid);
 
         let out = run(
             home.path(),
@@ -463,39 +491,55 @@ fn detach_refuses_reserved_pids() {
 }
 
 #[test]
-fn detach_clears_stamp_when_pid_is_gone() {
-    // A previously-attached pillbox crashed before clearing
-    // attached_pid. The stamped pid no longer exists. detach should
-    // notice (kill probe → ESRCH), clear the stamp, and exit cleanly
-    // without sending SIGTERM at whatever recycled pid lives there.
+fn a_pid_no_live_attach_holds_is_never_signalled() {
+    // A pillbox that crashed while attached left a pid behind, both in the
+    // old record field and in the lease file, but holds no lease: detach
+    // must treat the session as detached and signal nothing.
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let out = run(home.path(), cwd.path(), &["init"]);
     assert_ok(&out, "init");
-    // Pick a pid we're confident is unused on this host. 0x7FFFFFFE
-    // sits below i32::MAX so it always fits libc::pid_t; it's also
-    // outside the default pid_max on every platform we ship to.
     plant_session_with_attached(home.path(), "abcdef222222", None, Some(0x7FFF_FFFE));
+    drop(hold_attach_lease(home.path(), "abcdef222222", 0x7FFF_FFFE));
 
     let out = run(
         home.path(),
         cwd.path(),
         &["session", "detach", "abcdef222222"],
     );
-    assert_ok(&out, "session detach (dead pid)");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("no longer exists"), "got: {stderr}");
+    assert_ok(&out, "session detach (no lease held)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("already detached"), "got: {stdout}");
 
-    // Stamp should now be cleared.
     let out = run(
         home.path(),
         cwd.path(),
         &["session", "info", "abcdef222222", "--json"],
     );
-    assert_ok(&out, "session info post-detach");
+    assert_ok(&out, "session info");
     let parsed: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(parsed["session"]["attached_pid"], serde_json::Value::Null);
+}
+
+#[test]
+fn info_reports_the_pid_holding_the_attach_lease() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let out = run(home.path(), cwd.path(), &["init"]);
+    assert_ok(&out, "init");
+    plant_session(home.path(), "abcdef333333", None);
+    let _lease = hold_attach_lease(home.path(), "abcdef333333", 4242);
+
+    let out = run(
+        home.path(),
+        cwd.path(),
+        &["session", "info", "abcdef333333", "--json"],
+    );
+    assert_ok(&out, "session info");
+    let parsed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(parsed["session"]["attached_pid"], 4242);
 }
 
 #[test]

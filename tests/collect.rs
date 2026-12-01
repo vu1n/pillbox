@@ -102,11 +102,27 @@ fn collect_emits_absolute_paths_and_as_refs_synthesizes_a_parented_ref() {
              sandbox_id = \"x\"\n\
              agent_id = \"claude\"\n\
              started_at = \"2026-01-01T00:00:00Z\"\n\
-             base_snapshot = \"{base_handle}\"\n\
-             result_snapshot = \"{result_handle}\"\n"
+             base_snapshot = \"{base_handle}\"\n"
         ),
     )
     .unwrap();
+    // The run's end names its result, as the agent's wrapper does.
+    assert_ok(
+        &run(
+            home.path(),
+            cwd,
+            &[
+                "session",
+                "done",
+                sid,
+                "--status",
+                "ok",
+                "--result-snapshot",
+                &result_handle,
+            ],
+        ),
+        "session done",
+    );
 
     // 5. collect with a RELATIVE --to and --as-refs.
     let out = run(

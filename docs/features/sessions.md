@@ -16,6 +16,9 @@ entry:
   - "src/gateway.rs"
 tests:
   - "tests/session.rs:session_done_emits_completed_event"
+  - "tests/session.rs:session_done_records_the_result_snapshot_on_its_terminal_event"
+  - "tests/session.rs:a_pid_no_live_attach_holds_is_never_signalled"
+  - "src/session.rs:the_attach_lease_has_one_holder_and_ends_with_it"
   - "src/events/log.rs:concurrent_appenders_get_unique_contiguous_seqs"
   - "tests/attach.rs:direct_socket_attach_carries_agent_output"
   - "src/contract.rs:contract_schema_is_current"
@@ -47,6 +50,8 @@ Users can inspect and drive sessions, replay attributed events, read artifacts/c
 `cargo test --no-default-features --test session` exercises the CLI against planted local records and verifies completion events and prefix handling. `cargo test --no-default-features events::log::tests` verifies replay/recovery and concurrent sequence assignment. `cargo test --no-default-features --test attach direct_socket_attach_carries_agent_output -- --ignored` explicitly runs the ignored local PTY-host test and checks an output marker without a VM; use an idle machine because it is timing-sensitive. `cargo test --no-default-features --features contract-schema contract_schema_is_current` checks the committed JSON Schema against `src/contract.rs`; `node --test cloudflare-spike/contract_codegen.test.mjs` checks that `check:contract` catches a stale or hand-edited `contract.ts` without rewriting it.
 
 ## Gotchas
+
+- A session record is written once, at launch, and never rewritten. Who is attached is the attach lease (`flock` on `sessions/<id>/attach.lock`, `session::attach_lease`/`attached_pid`), and a run's outcome and result snapshot are its terminal lifecycle event (`events::record_session_end`, read by `events::status::terminal_outcomes`). Records that still carry `attached_pid`/`result_snapshot` read the same: the pid is ignored, the snapshot is used when no terminal event names one.
 
 - The local registry/log is scoped to the selected pillbox; use the project directory or `--pillbox`.
 - Local log/WS subscription does not imply a managed replay broker. Managed returned evidence is copied into the local log.

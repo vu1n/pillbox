@@ -344,6 +344,7 @@ fn session_transcript(
 /// all emit (and `diagnose` then layers its extra fields).
 fn session_json_with_status(
     s: &session::Session,
+    facts: &session::RunFacts,
     status: events::status::SessionStatus,
     served_model: Option<
         &events::status::SourcedEvidence<crate::contract::ServedRunProfileEvidence>,
@@ -352,7 +353,7 @@ fn session_json_with_status(
         &events::status::SourcedEvidence<crate::contract::EffectiveRuntimeLimitsEvidence>,
     >,
 ) -> serde_json::Value {
-    let mut v = s.to_json_value();
+    let mut v = s.to_json_value(facts);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("status".into(), status.label().into());
         if let Some(execution) = obj.get_mut("execution").and_then(|v| v.as_object_mut()) {
@@ -405,6 +406,7 @@ fn session_list(resolved: &Pillbox, json: bool) -> Result<()> {
                 let d = events::status::summarize(resolved, s, terminal)?;
                 let mut v = session_json_with_status(
                     s,
+                    &session::RunFacts::read(resolved, s, terminal),
                     d.status,
                     d.served_model.as_ref(),
                     d.effective_limits.as_ref(),
@@ -434,7 +436,7 @@ fn session_list(resolved: &Pillbox, json: bool) -> Result<()> {
     );
     for s in &entries {
         let status = events::status::derive(resolved, s, terminal.get(&s.id))?;
-        let attached = match s.attached_pid {
+        let attached = match session::attached_pid(resolved, &s.id) {
             Some(_) => "active  ",
             None => "detached",
         };
@@ -462,6 +464,7 @@ fn session_info(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     if json {
         let mut v = session_json_with_status(
             &s,
+            &session::RunFacts::read(resolved, &s, terminal.get(&s.id)),
             status,
             d.served_model.as_ref(),
             d.effective_limits.as_ref(),
@@ -491,7 +494,7 @@ fn session_info(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     println!("  started_at:   {}", s.started_at);
     println!(
         "  attached_pid: {}",
-        match s.attached_pid {
+        match session::attached_pid(resolved, &s.id) {
             Some(p) => p.to_string(),
             None => "(detached)".to_string(),
         }
@@ -527,9 +530,11 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     };
     let conditions = events::status::conditions(&s, &d, terminal);
 
+    let facts = session::RunFacts::read(resolved, &s, terminal);
     if json {
         let mut v = session_json_with_status(
             &s,
+            &facts,
             d.status,
             d.served_model.as_ref(),
             d.effective_limits.as_ref(),
@@ -573,7 +578,7 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     println!("  started_at:   {}", s.started_at);
     println!(
         "  attached:     {}",
-        match s.attached_pid {
+        match facts.attached_pid {
             Some(p) => format!("yes (pid {p})"),
             None => "no (detached)".to_string(),
         }
@@ -583,7 +588,8 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     }
     println!(
         "  result_snap:  {}",
-        s.result_snapshot
+        facts
+            .result_snapshot
             .as_deref()
             .unwrap_or("(none — not finished, or no result pushed)")
     );
@@ -655,100 +661,46 @@ fn session_attach(resolved: &Pillbox, id: &str) -> Result<()> {
 
 fn session_detach(resolved: &Pillbox, id: &str) -> Result<()> {
     let s = session::resolve(resolved, id)?;
-    let pid = match s.attached_pid {
-        Some(p) => p,
-        None => {
-            println!("(session `{}` is already detached)", s.id);
-            return Ok(());
-        }
+    // Only the holder of the attach lease is signalled: a held lease means a
+    // live process, so a stale or recycled pid is never a target.
+    let Some(pid) = session::attached_pid(resolved, &s.id) else {
+        println!("(session `{}` is already detached)", s.id);
+        return Ok(());
     };
-    // SIGTERM the attached pillbox process. Its attach pump installs a
-    // SIGTERM handler (detach_enabled) that resolves the session as
-    // `Detached` → the reattach path marks the session detached and prints
-    // the reattach hint (then tears down its own transport). We clear the
-    // attached_pid field below as a belt-and-suspenders — if the attached
-    // pillbox has crashed already, its cleanup never ran.
-    //
-    // The session record is user-writable TOML — `attached_pid` could
-    // be hand-edited (or stale after a pillbox crash + pid reuse).
-    // Defenses, in order:
-    //   1. Reject pid <= 1 and our own pid up front — kill(0, _)
-    //      signals the whole process group; kill(-1, _) broadcasts;
-    //      kill(1, _) targets init/launchd. None of those can ever be
-    //      a pillbox we spawned.
-    //   2. Range-check into libc::pid_t (i32 on Linux/macOS).
-    //   3. Probe with kill(pid, 0) first: if the pid no longer exists
-    //      we treat the session as already-detached without sending a
-    //      signal to a recycled process.
-    // We cannot fully defeat pid reuse races (the kernel could recycle
-    // between probe and SIGTERM); these checks shrink the window and
-    // reject the obviously-wrong cases.
-    #[cfg(unix)]
-    {
-        let self_pid = i64::from(std::process::id());
-        if pid <= 1 || pid == self_pid {
-            return Err(PillboxError::runtime(
-                "session detach",
-                format!(
-                    "refusing to signal pid {pid} (reserved / self) — session record may be \
-                     corrupted; inspect `pillbox session info {}` and clear with `pillbox session rm`",
-                    s.id
-                ),
-            )
-            .into());
-        }
-        let target = libc::pid_t::try_from(pid).map_err(|_| {
-            PillboxError::runtime("session detach", format!("pid {pid} out of range"))
-        })?;
-        // Liveness probe: signal 0 returns 0 iff the pid exists AND we
-        // have permission to signal it. If ESRCH the attached pillbox
-        // already exited; clear the stamp and return without firing
-        // SIGTERM at whatever recycled pid now lives there.
-        // SAFETY: signal 0 performs no signal delivery, only the pid
-        // and permission checks. Always safe to call.
-        let probe = unsafe { libc::kill(target, 0) };
-        if probe != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                eprintln!("pillbox: warning: attached pid {pid} no longer exists; clearing stamp.");
-                session::mark_detached(resolved, &s.id)?;
-                return Ok(());
-            }
-            // EPERM or other: the pid exists but isn't ours to signal.
-            // Refuse rather than try.
-            return Err(PillboxError::runtime(
-                "session detach",
-                format!("kill probe pid {pid}: {err}"),
-            )
-            .into());
-        }
-        // SAFETY: SIGTERM to a validated pid we just confirmed is
-        // signalable by this uid; no signal handler installed on this
-        // side; we own the target process (it's another pillbox we
-        // spawned).
-        let rc = unsafe { libc::kill(target, libc::SIGTERM) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                eprintln!("pillbox: warning: kill {pid}: {err}");
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        return Err(PillboxError::resource(
+    // SIGTERM the attached pillbox process. Its attach pump installs a SIGTERM
+    // handler (detach_enabled) that resolves the session as `Detached`; exiting
+    // releases the lease. The lock file's content is user-writable, so a pid
+    // that cannot be another pillbox (init, a process group, ourselves) or is
+    // out of range is refused rather than signalled.
+    let self_pid = i64::from(std::process::id());
+    if pid <= 1 || pid == self_pid {
+        return Err(PillboxError::runtime(
             "session detach",
-            "session detach requires SIGTERM (Unix only) in v0.6",
+            format!(
+                "refusing to signal pid {pid} (reserved / self): the attach lease of \
+                 session `{}` names a pid no attached pillbox can have",
+                s.id
+            ),
         )
         .into());
     }
-    session::mark_detached(resolved, &s.id)?;
+    let target = libc::pid_t::try_from(pid)
+        .map_err(|_| PillboxError::runtime("session detach", format!("pid {pid} out of range")))?;
+    // SAFETY: SIGTERM to the pid holding this session's attach lease.
+    if unsafe { libc::kill(target, libc::SIGTERM) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(PillboxError::runtime(
+                "session detach",
+                format!("signal attached pid {pid}: {err}"),
+            )
+            .into());
+        }
+    }
     println!("pillbox: ✓ session `{}` detach signalled.", s.id);
     Ok(())
 }
 
-/// The `session rm` success banner; managed sessions only have a local record to drop.
 pub(crate) fn removed_line(s: &session::Session) -> String {
     if s.substrate.kind() == Some(crate::sandbox::SubstrateKind::Managed) {
         format!("pillbox: ✓ managed session `{}` record removed.", s.id)
@@ -904,7 +856,14 @@ fn session_pull(resolved: &Pillbox, id: &str, to: Option<&std::path::Path>) -> R
             .map_err(|e| PillboxError::runtime("session pull", format!("resolve cwd: {e}")))?
             .join(format!("session-{}", session.id)),
     };
-    match rehydrate_result(resolved, &session, &target, "session pull")? {
+    let result = session::result_snapshot_of(resolved, &session)?;
+    match rehydrate_result(
+        &session,
+        result.as_deref(),
+        resolved,
+        &target,
+        "session pull",
+    )? {
         RehydrateSource::Snapshot(handle) => println!(
             "pillbox: ✓ restored session `{}` (snapshot `{}`) into {}",
             session.id,
@@ -939,7 +898,8 @@ pub(crate) enum RehydrateSource {
 ///
 /// Two recovery sources, in priority order:
 ///   1. `result_snapshot` — the agent pushed its result tree into the rustic
-///      repo (set by `session done --result-snapshot`). Snapshot-backed,
+///      repo, and the run's terminal event names it (`session done
+///      --result-snapshot`, or a managed run's finish). Snapshot-backed,
 ///      survives `session rm`. The canonical path.
 ///   2. The live backend workspace clone — a libkrun server/detached session
 ///      runs headless against a CoW clone that nothing ever snapshots (no
@@ -948,17 +908,18 @@ pub(crate) enum RehydrateSource {
 ///      alive (it lives until `session rm`) copy them out directly. No rustic
 ///      push — this works for the global pillbox too (which owns no repo).
 pub(crate) fn rehydrate_result(
-    resolved: &Pillbox,
     session: &session::Session,
+    result_snapshot: Option<&str>,
+    resolved: &Pillbox,
     target: &std::path::Path,
     action: &'static str,
 ) -> Result<RehydrateSource> {
     use crate::workspace::{SnapshotHandle, WorkspaceBackend};
-    if let Some(handle_str) = session.result_snapshot.as_ref() {
+    if let Some(handle_str) = result_snapshot {
         let backend = resolved.workspace()?;
         std::fs::create_dir_all(target)
             .map_err(|e| PillboxError::runtime(action, format!("create {target:?}: {e}")))?;
-        let handle = SnapshotHandle::new(handle_str.clone());
+        let handle = SnapshotHandle::new(handle_str.to_string());
         backend.pull(target, Some(&handle))?;
         return Ok(RehydrateSource::Snapshot(handle));
     }
@@ -1458,19 +1419,20 @@ pub(crate) fn score(resolved: &Pillbox, id: &str, request: &ScoreRequest) -> Res
     let grade_dir: std::path::PathBuf = if let Some(ws) = workspace {
         ws.to_path_buf()
     } else {
-        let handle_str = snapshot
-            .map(str::to_string)
-            .or_else(|| session.result_snapshot.clone())
-            .ok_or_else(|| {
-                PillboxError::usage(
-                    "session score",
-                    format!("session `{}` has no result_snapshot to grade", session.id),
-                )
-                .with_next(format!(
-                    "pillbox session score {} --cmd \"…\" --workspace DIR",
-                    session.id
-                ))
-            })?;
+        let handle_str = match snapshot {
+            Some(snapshot) => Some(snapshot.to_string()),
+            None => session::result_snapshot_of(resolved, &session)?,
+        }
+        .ok_or_else(|| {
+            PillboxError::usage(
+                "session score",
+                format!("session `{}` has no result_snapshot to grade", session.id),
+            )
+            .with_next(format!(
+                "pillbox session score {} --cmd \"…\" --workspace DIR",
+                session.id
+            ))
+        })?;
         let tmp = tempfile::tempdir()
             .map_err(|e| PillboxError::runtime("session score", format!("temp dir: {e}")))?;
         resolved
@@ -1634,26 +1596,18 @@ fn session_done(
     // can't make us emit a multi-megabyte "id" field.
     validate_session_id(id)?;
     // Two paths sharing a CLI surface:
-    //   - host-side: registry has the record. Persist
-    //     `--result-snapshot` onto it so later `session pull <id>`
-    //     can rehydrate without round-tripping through the event
-    //     stream.
-    //   - sandbox-side: no record locally (the host owns it). Persist
-    //     is skipped; the event still fires with the snapshot in the
-    //     payload, and an orchestrator's webhook listener can call
-    //     `session done` on the host to update the registry there.
+    //   - host-side: registry has the record. The terminal line in the
+    //     host's lifecycle sink carries `--result-snapshot`, which is
+    //     where `session pull <id>` finds it.
+    //   - sandbox-side: no record locally (the host owns it). The event
+    //     fires with the snapshot in the payload, and an orchestrator's
+    //     webhook listener can call `session done` on the host to record
+    //     it there.
     //
     // `Option<Session>` carries the host-vs-sandbox distinction
     // through the event-emit boundary cleanly — no empty-string
     // stub-detection hack, no "is this real?" probes downstream.
-    let mut record = session::read(resolved, id)?;
-    if let (Some(snap), Some(s)) = (&result_snapshot, &mut record) {
-        s.result_snapshot = Some(snap.clone());
-        // Best-effort: a write failure here doesn't void the event.
-        if let Err(e) = session::write(resolved, s) {
-            eprintln!("pillbox: warning: result_snapshot not persisted to session record: {e}");
-        }
-    }
+    let record = session::read(resolved, id)?;
     let event = match status {
         DoneStatus::Ok => events::EventType::SessionCompleted {
             exit_code,
@@ -1667,7 +1621,8 @@ fn session_done(
             result_snapshot,
         },
     };
-    events::emit_session_event(resolved, event, id, record.as_ref());
+    // The terminal event is the run's outcome and result snapshot; the record is never rewritten.
+    events::record_session_end(resolved, event, id, record.as_ref())?;
     let label = match status {
         DoneStatus::Ok => "completed",
         DoneStatus::Failed => "failed",
@@ -1898,6 +1853,7 @@ mod tests {
 
         let v = session_json_with_status(
             &s,
+            &session::RunFacts::default(),
             events::status::SessionStatus::NeedsInput,
             Some(&served),
             Some(&limits),

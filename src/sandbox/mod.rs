@@ -399,8 +399,12 @@ pub(crate) enum Started {
         events: usize,
         exit_code: i32,
     },
-    /// A managed turn that has finished, with its result snapshot recorded.
-    ManagedFinished(Session),
+    /// A managed turn that has finished, with its result snapshot recorded
+    /// on its terminal event.
+    ManagedFinished {
+        session: Session,
+        result_snapshot: String,
+    },
 }
 
 impl Started {
@@ -411,7 +415,22 @@ impl Started {
             Started::Detached(session)
             | Started::ServerReady { session, .. }
             | Started::StructuredFinished { session, .. }
-            | Started::ManagedFinished(session) => Some(session),
+            | Started::ManagedFinished { session, .. } => Some(session),
+        }
+    }
+
+    /// What the start envelope reports beside the record: a run that has
+    /// already finished names its result; nothing is attached once `run`
+    /// returns.
+    pub(crate) fn facts(&self) -> crate::session::RunFacts {
+        crate::session::RunFacts {
+            attached_pid: None,
+            result_snapshot: match self {
+                Started::ManagedFinished {
+                    result_snapshot, ..
+                } => Some(result_snapshot.clone()),
+                _ => None,
+            },
         }
     }
 
@@ -437,7 +456,7 @@ impl Started {
             Started::Foreground => {
                 anyhow::bail!("started a foreground run, not a detached session")
             }
-            Started::ManagedFinished(session) => anyhow::bail!(
+            Started::ManagedFinished { session, .. } => anyhow::bail!(
                 "started a managed run (`{}`), not a local detached session",
                 session.id
             ),
@@ -628,7 +647,10 @@ mod tests {
         assert!(Started::Foreground.session().is_none());
         let err = format!("{:#}", Started::Foreground.into_live_session().unwrap_err());
         assert!(err.contains("foreground"), "{err}");
-        let managed = Started::ManagedFinished(s.clone());
+        let managed = Started::ManagedFinished {
+            session: s.clone(),
+            result_snapshot: "snap".into(),
+        };
         assert!(managed.session().is_some());
         let err = format!("{:#}", managed.into_live_session().unwrap_err());
         assert!(err.contains("managed"), "{err}");

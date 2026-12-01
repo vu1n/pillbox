@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use rand::{distr::Alphanumeric, Rng};
 use rustic_backend::BackendOptions;
 use rustic_core::{
-    repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, KeyOptions,
+    repofile::SnapshotFile, BackupOptions, ConfigOptions, Credentials, Excludes, KeyOptions,
     LocalDestination, LsOptions, PathList, Repository, RepositoryOptions, RestoreOptions,
     SnapshotOptions,
 };
@@ -418,6 +418,8 @@ impl WorkspaceBackend for RusticBackend {
         // carry absolute paths, but new pushes can be restored directly into
         // a remote mount directory without creating `/tmp/...` prefixes.
         backup_opts.as_path = Some(PathBuf::from("."));
+        // A workspace snapshot never holds a secret: every snapshot is sandbox input.
+        backup_opts.excludes = Excludes::default().globs(pillbox_credentials::secret_globs());
         let snap = repo
             .backup(&backup_opts, &source, snap)
             .map_err(|e| rustic_err("workspace push", e))?;
@@ -836,6 +838,76 @@ mod tests {
         let all = backend.snapshots().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].handle, snap.handle);
+    }
+
+    /// Every name the secret table rules on, as a file and as a directory, so
+    /// the glob form rustic filters with is proven to say what the table says.
+    #[test]
+    fn push_leaves_out_exactly_what_the_secret_scrub_drops() {
+        let (backend, dir) = fresh_local_backend();
+        let ws = dir.path().join("ws");
+        let mut names: Vec<String> = pillbox_credentials::SECRET_FILE_NAMES
+            .iter()
+            .chain(pillbox_credentials::SECRET_DIRS)
+            .map(|n| n.to_string())
+            .chain(
+                pillbox_credentials::NEVER_PACKED
+                    .iter()
+                    .map(|p| p.rsplit('/').next().unwrap().to_string()),
+            )
+            .chain(
+                pillbox_credentials::SECRET_FILE_EXTS
+                    .iter()
+                    .map(|e| format!("a.{e}")),
+            )
+            .chain(
+                pillbox_credentials::ENV_TEMPLATE_SUFFIXES
+                    .iter()
+                    .flat_map(|s| {
+                        [
+                            format!(".env{s}"),
+                            format!(".env.local{s}"),
+                            format!(".env{s}.pem"),
+                        ]
+                    }),
+            )
+            .collect();
+        names.extend(
+            [
+                ".env",
+                ".env.local",
+                ".envrc",
+                "main.rs",
+                "auth.json",
+                "key",
+                ".git",
+            ]
+            .map(String::from),
+        );
+        for sub in ["", "nested/"] {
+            fs::create_dir_all(ws.join(sub).join("as-dirs")).unwrap();
+            for name in &names {
+                fs::write(ws.join(sub).join(name), b"x").unwrap();
+                let d = ws.join(sub).join("as-dirs").join(name);
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("inside"), b"x").unwrap();
+            }
+        }
+
+        let snap = backend.push(&ws, PushOptions::default()).unwrap();
+        let restored = dir.path().join("restored");
+        fs::create_dir_all(&restored).unwrap();
+        backend.pull(&restored, Some(&snap.handle)).unwrap();
+
+        let expected = crate::workspace::scrub::plan(&ws).unwrap();
+        let got = crate::workspace::scrub::plan(&restored).unwrap();
+        assert!(
+            got.secrets.is_empty(),
+            "a snapshot restored secrets: {:?}",
+            got.secrets
+        );
+        assert_eq!(got.kept, expected.kept);
+        assert!(!expected.secrets.is_empty());
     }
 
     #[test]

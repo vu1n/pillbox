@@ -534,8 +534,8 @@ credential/workspace source, or a shared warm-base tree.
 
 **In-repo landing:**
 - **Reuse the canonical denylist** — the spike hand-rolled a crude `is_secret`;
-  the repo already has `workspace::ingest` (`is_secret_dir` / `is_secret_basename`
-  / `IngestPlan`) from the workspace-ingest work, which is *better* (covers
+  the repo already has `workspace::ingest` (now `workspace::scrub` over
+  `pillbox_credentials::{is_secret_dir, is_secret_file}`) from the workspace-ingest work, which is *better* (covers
   `.gnupg`, spares `.env.example`/`.env.sample` templates, and *reports* dropped
   secrets — no silent caps). The CoW path must call it, not duplicate it.
 - **Compose with rustic, don't replace it** — the flow is `rustic pull` (or cwd)
@@ -623,7 +623,7 @@ Docker untouched until step 8. Slices (each its own commit, default build green)
     `docker export` → cached `~/.pillbox/krun/rootfs/<image>` (virtio-fs root).
   - ✅ **L3 Creds + workspace + env** — `run()` mirrors `sandbox::docker::run`:
     shares the auth home live at `GUEST_HOME` (cred check + pretrust seed), CoW-
-    clones the workspace + scrubs it via the **canonical `workspace::ingest`**
+    clones the workspace + scrubs it via the **canonical `workspace::scrub`**
     denylist (verified: `.env` scrubbed, `app.py` kept), composes env via
     `resolve_run_env`, forwards it as the child's environment (not argv/file).
     Verified: claude launched in the VM with creds + scrubbed workspace + env.

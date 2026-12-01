@@ -38,6 +38,7 @@ mod events;
 mod execution;
 mod gateway;
 mod guest_files;
+mod invocation;
 mod memory;
 mod paths;
 mod pillbox;

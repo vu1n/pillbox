@@ -44,7 +44,7 @@ impl SandboxBackend for LibkrunBackend {
         resolved: &Pillbox,
         repository: &std::path::Path,
         request: &crate::execution::ExecuteRequest,
-        owner: &mut crate::execution::store::OwnedInvocation,
+        owner: &mut crate::invocation::OwnedInvocation,
     ) -> Result<crate::execution::Completion> {
         crate::execution::microvm::local::execute(resolved, repository, request, owner)
     }
@@ -224,9 +224,8 @@ impl ForegroundHooks for RunHooks<'_> {
             pty_pid: 0,
             agent_id: self.spec.id.to_string(),
             started_at: crate::session::now_rfc3339(),
-            attached_pid: Some(std::process::id() as i64),
             base_snapshot: None,
-            result_snapshot: None,
+            legacy_result_snapshot: None,
             expires_at: None,
             guest_cwd: self.guest_workspace.to_string(),
             substrate: crate::sandbox::Substrate::Libkrun(None),
@@ -1444,9 +1443,8 @@ fn launch_detached(
             pty_pid: 0,
             agent_id: spec.id.to_string(),
             started_at: crate::session::now_rfc3339(),
-            attached_pid: None,
             base_snapshot: None,
-            result_snapshot: None,
+            legacy_result_snapshot: None,
             expires_at: opts.ttl_seconds.map(crate::session::expires_at_from_ttl),
             guest_cwd,
             substrate: crate::sandbox::Substrate::Libkrun(Some(handle.clone())),
@@ -1698,9 +1696,8 @@ fn launch_server_vm(
             pty_pid: 0,
             agent_id: spec.id.to_string(),
             started_at: crate::session::now_rfc3339(),
-            attached_pid: None,
             base_snapshot: None,
-            result_snapshot: None,
+            legacy_result_snapshot: None,
             expires_at: opts.ttl_seconds.map(crate::session::expires_at_from_ttl),
             guest_cwd: guest_workspace.clone(),
             substrate: crate::sandbox::Substrate::Libkrun(Some(handle.clone())),
@@ -1766,7 +1763,7 @@ fn structured_vmm_diagnostic(stderr: &[u8]) -> Option<String> {
 fn fail_structured_launch<T>(
     resolved: &Pillbox,
     agent_id: &str,
-    session: &mut crate::session::Session,
+    session: &crate::session::Session,
     requested: Option<crate::contract::RequestedRunProfile>,
     log: &mut crate::events::log::SessionLog,
     error: anyhow::Error,
@@ -1778,8 +1775,6 @@ fn fail_structured_launch<T>(
     {
         return Err(error);
     }
-    session.attached_pid = None;
-    crate::session::write(resolved, session)?;
     crate::sandbox::structured::append_unavailable_terminal(
         agent_id,
         &session.id,
@@ -1939,15 +1934,14 @@ fn run_structured(spec: &AgentSpec, opts: RunOpts, resolved: &Pillbox) -> Result
 
     let session_id = crate::session::Session::new_id();
     let handle = vm.handle(0);
-    let mut session = crate::session::Session {
+    let session = crate::session::Session {
         id: session_id.clone(),
         label: opts.label.clone(),
         pty_pid: 0,
         agent_id: spec.id.to_string(),
         started_at: crate::session::now_rfc3339(),
-        attached_pid: Some(std::process::id() as i64),
         base_snapshot: None,
-        result_snapshot: None,
+        legacy_result_snapshot: None,
         expires_at: opts.ttl_seconds.map(crate::session::expires_at_from_ttl),
         guest_cwd: guest_workspace,
         substrate: crate::sandbox::Substrate::Libkrun(Some(handle.clone())),
@@ -1955,6 +1949,8 @@ fn run_structured(spec: &AgentSpec, opts: RunOpts, resolved: &Pillbox) -> Result
         requested_execution,
     };
     crate::session::write(resolved, &session)?;
+    // This process is attached to the structured run until the agent exits.
+    let attached = crate::session::attach_lease(resolved, &session.id)?;
     // The record now owns the clones and spec (`session rm` tears them down); the
     // rootfs passes to the VM below.
     vm.workspace_clone.preserve();
@@ -2003,7 +1999,7 @@ fn run_structured(spec: &AgentSpec, opts: RunOpts, resolved: &Pillbox) -> Result
             return fail_structured_launch(
                 resolved,
                 spec.id,
-                &mut session,
+                &session,
                 requested.clone(),
                 &mut log,
                 error,
@@ -2011,8 +2007,7 @@ fn run_structured(spec: &AgentSpec, opts: RunOpts, resolved: &Pillbox) -> Result
         }
     };
     report_egress_refusals(egress_log.as_deref());
-    session.attached_pid = None;
-    crate::session::write(resolved, &session)?;
+    drop(attached);
     let process_exit = status.code().unwrap_or(1);
     let capture = creds_share.join(events_file);
     let drained = (|| -> Result<(usize, i32)> {
@@ -2640,14 +2635,14 @@ pub(crate) fn reattach(resolved: &Pillbox, session: &crate::session::Session) ->
     let handle = LibkrunHandle::decode(session)?;
     eprintln!("pillbox: reattaching to session `{}` …", session.id);
     eprintln!("pillbox: detach with Ctrl-A D");
-    crate::session::mark_attached(resolved, &session.id, std::process::id() as i64)?;
+    let attached = crate::session::attach_lease(resolved, &session.id)?;
     let outcome = (|| -> Result<pump::Outcome> {
         let stream = UnixStream::connect(&handle.sock)
             .with_context(|| format!("connect attach socket {}", handle.sock))?;
         let write_half = stream.try_clone().context("clone attach stream")?;
         pump::attach_terminal(stream, write_half, true)
     })();
-    let _ = crate::session::mark_detached(resolved, &session.id);
+    drop(attached);
     match outcome? {
         pump::Outcome::Detached | pump::Outcome::Disconnected => {
             eprintln!(
@@ -3523,9 +3518,10 @@ mod tests {
                 state_dir: directory.path().join("state"),
                 meta: None,
             };
-            let mut session = Session::test_fixture();
-            session.attached_pid = Some(12345);
+            let session = Session::test_fixture();
             crate::session::write(&resolved, &session).unwrap();
+            let written =
+                std::fs::read(crate::session::record_path(&resolved, &session.id)).unwrap();
             let mut log = crate::events::log::SessionLog::open(&resolved, &session.id).unwrap();
             let error = if unconfirmed {
                 anyhow::Error::new(crate::execution::TeardownUnconfirmed)
@@ -3536,7 +3532,7 @@ mod tests {
             let error = fail_structured_launch::<()>(
                 &resolved,
                 "pi",
-                &mut session,
+                &session,
                 Some(
                     crate::contract::RequestedRunProfile::parse("test/model", None, None).unwrap(),
                 ),
@@ -3550,14 +3546,11 @@ mod tests {
                     .is_some(),
                 unconfirmed
             );
-            let stored = crate::session::read(&resolved, &session.id)
-                .unwrap()
-                .unwrap();
+            // The record is written once, at launch: a failed launch never rewrites it.
             assert_eq!(
-                stored.attached_pid,
-                if unconfirmed { Some(12345) } else { None }
+                std::fs::read(crate::session::record_path(&resolved, &session.id)).unwrap(),
+                written
             );
-            assert_eq!(session.attached_pid, stored.attached_pid);
             let events = log.read_from(0).unwrap();
             assert_eq!(events.len(), usize::from(!unconfirmed));
             if !unconfirmed {

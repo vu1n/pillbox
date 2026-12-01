@@ -48,7 +48,14 @@ impl SessionOps for LiveSessions {
 
     fn pull(&self, resolved: &Pillbox, id: &str, to: &Path) -> Result<()> {
         let session = crate::session::resolve(resolved, id)?;
-        crate::commands::session::rehydrate_result(resolved, &session, to, "dispatch")?;
+        let result = crate::session::result_snapshot_of(resolved, &session)?;
+        crate::commands::session::rehydrate_result(
+            &session,
+            result.as_deref(),
+            resolved,
+            to,
+            "dispatch",
+        )?;
         Ok(())
     }
 }
@@ -74,7 +81,7 @@ pub(crate) fn restore_bookmark(
         .with_context(|| format!("temp dir for {purpose}"))?;
     let handle = crate::bookmarks::resolve_existing(resolved, bookmark)?;
     resolved.workspace()?.pull(dir.path(), Some(&handle))?;
-    crate::workspace::ingest::scrub_secrets(dir.path())?;
+    crate::workspace::scrub::scrub_secrets(dir.path())?;
     Ok(dir)
 }
 
@@ -89,7 +96,7 @@ pub(crate) fn copy_base_dir(src: &Path, purpose: &str) -> Result<tempfile::TempD
     let tree = dir.path().join("ws");
     crate::workspace::cow::cow_clone_dir(src, &tree)
         .with_context(|| format!("copy {} for {purpose}", src.display()))?;
-    crate::workspace::ingest::scrub_secrets(&tree)?;
+    crate::workspace::scrub::scrub_secrets(&tree)?;
     Ok(dir)
 }
 

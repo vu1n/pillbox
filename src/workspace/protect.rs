@@ -969,7 +969,7 @@ impl GradeTree {
             format!("copy worker workspace {} for grading", workspace.display())
         })?;
         drop(modes);
-        super::ingest::scrub_secrets(&path)?;
+        super::scrub::scrub_secrets(&path)?;
         let report = restore_protected(&path, base, set)?;
         if let Some(src) = grader_files {
             inject_grader_files(&path, src)?;

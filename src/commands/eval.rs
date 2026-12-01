@@ -8,10 +8,10 @@
 //! and emits a machine-readable comparison.
 //!
 //! **Built on the existing primitives, not a rebuild.** Each cell is the same
-//! `run --detach --json` → `session send` → `session wait-idle` → `session
-//! score` chain dispatch and the bash eval rig (`scripts/eval/*`) already use —
-//! driven in-process through the typed session calls (`commands::run::start`,
-//! `session::send`, `stream::wait_idle`, `session::score`). The genuinely-new bits are the **declarative spec** and the
+//! `run --detach --json` → `session send` (one turn, sent and waited out) →
+//! `session score` chain dispatch and the bash eval rig (`scripts/eval/*`)
+//! already use — driven in-process through the typed session calls
+//! (`commands::run::start`, `session::turn`, `session::score`). The genuinely-new bits are the **declarative spec** and the
 //! **variant × trial matrix**. The variance statistics are NOT reimplemented:
 //! `eval` emits JSONL in the exact `{task, cond, trial, score, cost}` schema
 //! `scripts/eval/paired-stats.py` consumes, so the σ̂ / paired-lift CI is one
@@ -37,7 +37,7 @@ use crate::commands::grading::{
     copy_base_dir, dispatch_clone_source, grade_protect_set, grade_worker, grader_vm_available,
     restore_bookmark, GradeKnobs, GradePolicy, KnobNames, LiveSessions, SessionOps,
 };
-use crate::commands::session::{self, stream};
+use crate::commands::session;
 use crate::commands::{self};
 use crate::contract::Scored;
 use crate::errors::PillboxError;
@@ -541,14 +541,27 @@ impl<'a> Runner<'a> {
         prompt: &str,
     ) -> Result<(String, Scored)> {
         let session = self.start_session(spec, v)?;
-        // Drive the prompt as turn 1, then block until idle (bounded by budget).
-        session::send(self.resolved, &session, prompt)?;
-        stream::wait_idle(
+        // Drive the prompt as turn 1, an invocation of the session, bounded by budget.
+        let turn = session::turn(
             self.resolved,
             &session,
-            Some(Duration::from_secs(spec.max_seconds())),
+            prompt,
             None,
+            Some(Duration::from_secs(spec.max_seconds())),
         )?;
+        // A turn not delivered or not seen to end within budget has nothing to grade.
+        if matches!(
+            turn.record.status,
+            crate::invocation::Status::Interrupted | crate::invocation::Status::Cancelled
+        ) || turn.record.detail["reason"] == "not_delivered"
+        {
+            anyhow::bail!(
+                "turn `{}` of session `{session}` ended {:?}: {}",
+                turn.record.invocation_id,
+                turn.record.status,
+                turn.record.detail
+            );
+        }
         let grade = self.grade(&session, spec)?;
         Ok((session, grade))
     }

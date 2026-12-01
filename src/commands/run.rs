@@ -159,7 +159,7 @@ fn started_lines(started: &Started, json: bool) -> Vec<String> {
         return Vec::new();
     };
     if json {
-        return vec![crate::session::started_json(session)];
+        return vec![crate::session::started_json(session, &started.facts())];
     }
     match started {
         Started::Foreground => Vec::new(),
@@ -207,7 +207,7 @@ fn started_lines(started: &Started, json: bool) -> Vec<String> {
             "pillbox: ✓ {} session `{}` finished ({events} durable events)",
             session.agent_id, session.id
         )],
-        Started::ManagedFinished(session) => vec![
+        Started::ManagedFinished { session, .. } => vec![
             format!(
                 "pillbox: ✓ managed session `{}` finished; result snapshot recorded.",
                 session.id
@@ -324,10 +324,21 @@ mod tests {
                 events: 3,
                 exit_code: 0,
             },
-            Started::ManagedFinished(session.clone()),
         ] {
             assert_eq!(started_lines(&started, true), vec![FIXTURE_ENVELOPE]);
         }
+        // A run that has already finished names its result in the same shape.
+        let managed = Started::ManagedFinished {
+            session: session.clone(),
+            result_snapshot: "snap-result".into(),
+        };
+        assert_eq!(
+            started_lines(&managed, true),
+            vec![FIXTURE_ENVELOPE.replace(
+                r#""result_snapshot":null"#,
+                r#""result_snapshot":"snap-result""#
+            )]
+        );
         assert!(started_lines(&Started::Foreground, true).is_empty());
     }
 
@@ -384,7 +395,13 @@ mod tests {
             vec!["pillbox: ✓ claude session `abc123def456` finished (7 durable events)"]
         );
         assert_eq!(
-            started_lines(&Started::ManagedFinished(libkrun_fixture()), false),
+            started_lines(
+                &Started::ManagedFinished {
+                    session: libkrun_fixture(),
+                    result_snapshot: "snap".into(),
+                },
+                false
+            ),
             vec![
                 "pillbox: ✓ managed session `abc123def456` finished; result snapshot recorded.",
                 "         pillbox session pull abc123def456   # rehydrate the result",

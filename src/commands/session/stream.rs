@@ -230,7 +230,7 @@ pub(crate) fn wait_idle(
     id: &str,
     timeout: Option<std::time::Duration>,
     from: Option<u64>,
-) -> Result<()> {
+) -> Result<TurnEnd> {
     use crate::contract::Payload;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -268,19 +268,12 @@ pub(crate) fn wait_idle(
             .map(|ev| ev.seq)
             .max()
             .unwrap_or(0);
-        let last_idle = existing
+        let last_end = existing
             .iter()
-            .filter(|ev| {
-                matches!(
-                    &ev.payload,
-                    Payload::AttentionRequired(_) | Payload::RunFinished(_) | Payload::RunFailed(_)
-                )
-            })
-            .map(|ev| ev.seq)
-            .max()
-            .unwrap_or(0);
-        if last_idle > last_turn {
-            return Ok(());
+            .filter_map(|ev| TurnEnd::of(&ev.payload, ev.seq))
+            .max_by_key(|end| end.seq);
+        if let Some(end) = last_end.filter(|end| end.seq > last_turn) {
+            return Ok(end);
         }
     }
 
@@ -294,26 +287,58 @@ pub(crate) fn wait_idle(
     // joined) when this call returns, so no deadline outlives the wait.
     let _deadline = timeout.map(|timeout| Watchdog::arm(timeout, Arc::clone(&stop)));
 
-    let mut idle = false;
+    let mut end = None;
     log.subscribe(from, &stop, |ev| {
-        let done = matches!(
-            ev.payload,
-            Payload::AttentionRequired(_) | Payload::RunFinished(_) | Payload::RunFailed(_)
-        );
-        if done {
-            idle = true;
-        }
-        !done // keep subscribing until a turn-done event (or `stop`/timeout)
+        end = TurnEnd::of(&ev.payload, ev.seq);
+        end.is_none() // keep subscribing until a turn-done event (or `stop`/timeout)
     })?;
 
-    if !idle {
-        return Err(PillboxError::runtime(
+    end.ok_or_else(|| {
+        PillboxError::runtime(
             "session wait-idle",
             format!("session `{}` did not go idle within the timeout", s.id),
         )
-        .into());
+        .into()
+    })
+}
+
+/// How a session's turn ended, from the §0 event that ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnEnd {
+    pub(crate) kind: TurnEndKind,
+    /// The ending event's log seq.
+    pub(crate) seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnEndKind {
+    /// The agent ended its turn and awaits input.
+    Idle,
+    /// The agent stopped its turn on an error (model unavailable, interrupted)
+    /// and awaits input; its run goes on.
+    Stalled,
+    /// The agent's run finished.
+    Finished,
+    /// The agent's run failed.
+    Failed,
+}
+
+impl TurnEnd {
+    // A turn ends on exactly these events: attention (awaiting input, or stalled on an
+    // error), run finished, run failed.
+    fn of(payload: &crate::contract::Payload, seq: u64) -> Option<Self> {
+        use crate::contract::{AttentionReason, Payload};
+        let kind = match payload {
+            Payload::AttentionRequired(a) if a.reason == AttentionReason::ErrorStalled => {
+                TurnEndKind::Stalled
+            }
+            Payload::AttentionRequired(_) => TurnEndKind::Idle,
+            Payload::RunFinished(_) => TurnEndKind::Finished,
+            Payload::RunFailed(_) => TurnEndKind::Failed,
+            _ => return None,
+        };
+        Some(Self { kind, seq })
     }
-    Ok(())
 }
 
 /// A deadline for [`wait_idle`]: its thread sets `stop` once `timeout` passes.

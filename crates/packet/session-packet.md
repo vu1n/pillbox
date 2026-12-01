@@ -92,10 +92,12 @@ with reason `skipped`. Stratus passes `--skip-dir node_modules`: an install
 regenerates it, and a monorepo's install alone can pass the 1 GiB limit. A file
 with that name is still packed, and the `harness/` tree is never skipped.
 
-Sockets, FIFOs and devices are skipped with reason `special`. The workspace
-ingest denylist (`.env*`, `*.pem`, `.ssh/`, …; pillbox's `src/workspace/ingest.rs`) is
-**not** applied: it governs what enters a sandbox, and a packet must restore
-the workspace the agent left, including checked-in key fixtures.
+Sockets, FIFOs and devices are skipped with reason `special`. Both rules above
+are `pillbox_credentials::is_never_packed`. The same crate's secret rules
+(`is_secret_dir` / `is_secret_file`: `.env*`, `*.pem`, `.ssh/`, …) are **not**
+applied: they govern what leaves the host for a sandbox or a workspace
+snapshot, and a packet must restore the workspace the agent left, including
+checked-in key fixtures.
 
 ## Limits
 

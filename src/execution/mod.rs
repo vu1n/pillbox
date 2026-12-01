@@ -11,7 +11,6 @@ pub(crate) mod opencode;
 pub(crate) mod pi_text;
 pub(crate) mod protocol;
 pub(crate) mod snapshot;
-pub(crate) mod store;
 pub(crate) mod usage;
 pub(crate) mod verifier;
 

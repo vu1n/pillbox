@@ -166,7 +166,12 @@ pub(crate) fn dispatch(resolved: &Pillbox, action: SessionAction) -> Result<()> 
         SessionAction::Attach { id } => session_attach(resolved, &id),
         SessionAction::Detach { id } => session_detach(resolved, &id),
         SessionAction::Rm { id } => session_rm(resolved, &id),
-        SessionAction::Send { id, text } => session_send(resolved, &id, &text),
+        SessionAction::Send {
+            id,
+            text,
+            invocation_id,
+            timeout,
+        } => session_send(resolved, &id, &text, invocation_id.as_deref(), timeout),
         SessionAction::Annotate { id, text, anchor } => {
             session_annotate(resolved, &id, &text, anchor.as_deref())
         }
@@ -344,6 +349,7 @@ fn session_transcript(
 /// all emit (and `diagnose` then layers its extra fields).
 fn session_json_with_status(
     s: &session::Session,
+    facts: &session::RunFacts,
     status: events::status::SessionStatus,
     served_model: Option<
         &events::status::SourcedEvidence<crate::contract::ServedRunProfileEvidence>,
@@ -352,7 +358,7 @@ fn session_json_with_status(
         &events::status::SourcedEvidence<crate::contract::EffectiveRuntimeLimitsEvidence>,
     >,
 ) -> serde_json::Value {
-    let mut v = s.to_json_value();
+    let mut v = s.to_json_value(facts);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("status".into(), status.label().into());
         if let Some(execution) = obj.get_mut("execution").and_then(|v| v.as_object_mut()) {
@@ -405,6 +411,7 @@ fn session_list(resolved: &Pillbox, json: bool) -> Result<()> {
                 let d = events::status::summarize(resolved, s, terminal)?;
                 let mut v = session_json_with_status(
                     s,
+                    &session::RunFacts::read(resolved, s, terminal),
                     d.status,
                     d.served_model.as_ref(),
                     d.effective_limits.as_ref(),
@@ -434,7 +441,7 @@ fn session_list(resolved: &Pillbox, json: bool) -> Result<()> {
     );
     for s in &entries {
         let status = events::status::derive(resolved, s, terminal.get(&s.id))?;
-        let attached = match s.attached_pid {
+        let attached = match session::attached_pid(resolved, &s.id) {
             Some(_) => "active  ",
             None => "detached",
         };
@@ -462,6 +469,7 @@ fn session_info(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     if json {
         let mut v = session_json_with_status(
             &s,
+            &session::RunFacts::read(resolved, &s, terminal.get(&s.id)),
             status,
             d.served_model.as_ref(),
             d.effective_limits.as_ref(),
@@ -491,7 +499,7 @@ fn session_info(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     println!("  started_at:   {}", s.started_at);
     println!(
         "  attached_pid: {}",
-        match s.attached_pid {
+        match session::attached_pid(resolved, &s.id) {
             Some(p) => p.to_string(),
             None => "(detached)".to_string(),
         }
@@ -527,9 +535,11 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     };
     let conditions = events::status::conditions(&s, &d, terminal);
 
+    let facts = session::RunFacts::read(resolved, &s, terminal);
     if json {
         let mut v = session_json_with_status(
             &s,
+            &facts,
             d.status,
             d.served_model.as_ref(),
             d.effective_limits.as_ref(),
@@ -573,7 +583,7 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     println!("  started_at:   {}", s.started_at);
     println!(
         "  attached:     {}",
-        match s.attached_pid {
+        match facts.attached_pid {
             Some(p) => format!("yes (pid {p})"),
             None => "no (detached)".to_string(),
         }
@@ -583,7 +593,8 @@ fn session_diagnose(resolved: &Pillbox, id: &str, json: bool) -> Result<()> {
     }
     println!(
         "  result_snap:  {}",
-        s.result_snapshot
+        facts
+            .result_snapshot
             .as_deref()
             .unwrap_or("(none — not finished, or no result pushed)")
     );
@@ -655,100 +666,46 @@ fn session_attach(resolved: &Pillbox, id: &str) -> Result<()> {
 
 fn session_detach(resolved: &Pillbox, id: &str) -> Result<()> {
     let s = session::resolve(resolved, id)?;
-    let pid = match s.attached_pid {
-        Some(p) => p,
-        None => {
-            println!("(session `{}` is already detached)", s.id);
-            return Ok(());
-        }
+    // Only the holder of the attach lease is signalled: a held lease means a
+    // live process, so a stale or recycled pid is never a target.
+    let Some(pid) = session::attached_pid(resolved, &s.id) else {
+        println!("(session `{}` is already detached)", s.id);
+        return Ok(());
     };
-    // SIGTERM the attached pillbox process. Its attach pump installs a
-    // SIGTERM handler (detach_enabled) that resolves the session as
-    // `Detached` → the reattach path marks the session detached and prints
-    // the reattach hint (then tears down its own transport). We clear the
-    // attached_pid field below as a belt-and-suspenders — if the attached
-    // pillbox has crashed already, its cleanup never ran.
-    //
-    // The session record is user-writable TOML — `attached_pid` could
-    // be hand-edited (or stale after a pillbox crash + pid reuse).
-    // Defenses, in order:
-    //   1. Reject pid <= 1 and our own pid up front — kill(0, _)
-    //      signals the whole process group; kill(-1, _) broadcasts;
-    //      kill(1, _) targets init/launchd. None of those can ever be
-    //      a pillbox we spawned.
-    //   2. Range-check into libc::pid_t (i32 on Linux/macOS).
-    //   3. Probe with kill(pid, 0) first: if the pid no longer exists
-    //      we treat the session as already-detached without sending a
-    //      signal to a recycled process.
-    // We cannot fully defeat pid reuse races (the kernel could recycle
-    // between probe and SIGTERM); these checks shrink the window and
-    // reject the obviously-wrong cases.
-    #[cfg(unix)]
-    {
-        let self_pid = i64::from(std::process::id());
-        if pid <= 1 || pid == self_pid {
-            return Err(PillboxError::runtime(
-                "session detach",
-                format!(
-                    "refusing to signal pid {pid} (reserved / self) — session record may be \
-                     corrupted; inspect `pillbox session info {}` and clear with `pillbox session rm`",
-                    s.id
-                ),
-            )
-            .into());
-        }
-        let target = libc::pid_t::try_from(pid).map_err(|_| {
-            PillboxError::runtime("session detach", format!("pid {pid} out of range"))
-        })?;
-        // Liveness probe: signal 0 returns 0 iff the pid exists AND we
-        // have permission to signal it. If ESRCH the attached pillbox
-        // already exited; clear the stamp and return without firing
-        // SIGTERM at whatever recycled pid now lives there.
-        // SAFETY: signal 0 performs no signal delivery, only the pid
-        // and permission checks. Always safe to call.
-        let probe = unsafe { libc::kill(target, 0) };
-        if probe != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                eprintln!("pillbox: warning: attached pid {pid} no longer exists; clearing stamp.");
-                session::mark_detached(resolved, &s.id)?;
-                return Ok(());
-            }
-            // EPERM or other: the pid exists but isn't ours to signal.
-            // Refuse rather than try.
-            return Err(PillboxError::runtime(
-                "session detach",
-                format!("kill probe pid {pid}: {err}"),
-            )
-            .into());
-        }
-        // SAFETY: SIGTERM to a validated pid we just confirmed is
-        // signalable by this uid; no signal handler installed on this
-        // side; we own the target process (it's another pillbox we
-        // spawned).
-        let rc = unsafe { libc::kill(target, libc::SIGTERM) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                eprintln!("pillbox: warning: kill {pid}: {err}");
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        return Err(PillboxError::resource(
+    // SIGTERM the attached pillbox process. Its attach pump installs a SIGTERM
+    // handler (detach_enabled) that resolves the session as `Detached`; exiting
+    // releases the lease. The lock file's content is user-writable, so a pid
+    // that cannot be another pillbox (init, a process group, ourselves) or is
+    // out of range is refused rather than signalled.
+    let self_pid = i64::from(std::process::id());
+    if pid <= 1 || pid == self_pid {
+        return Err(PillboxError::runtime(
             "session detach",
-            "session detach requires SIGTERM (Unix only) in v0.6",
+            format!(
+                "refusing to signal pid {pid} (reserved / self): the attach lease of \
+                 session `{}` names a pid no attached pillbox can have",
+                s.id
+            ),
         )
         .into());
     }
-    session::mark_detached(resolved, &s.id)?;
+    let target = libc::pid_t::try_from(pid)
+        .map_err(|_| PillboxError::runtime("session detach", format!("pid {pid} out of range")))?;
+    // SAFETY: SIGTERM to the pid holding this session's attach lease.
+    if unsafe { libc::kill(target, libc::SIGTERM) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(PillboxError::runtime(
+                "session detach",
+                format!("signal attached pid {pid}: {err}"),
+            )
+            .into());
+        }
+    }
     println!("pillbox: ✓ session `{}` detach signalled.", s.id);
     Ok(())
 }
 
-/// The `session rm` success banner; managed sessions only have a local record to drop.
 pub(crate) fn removed_line(s: &session::Session) -> String {
     if s.substrate.kind() == Some(crate::sandbox::SubstrateKind::Managed) {
         format!("pillbox: ✓ managed session `{}` record removed.", s.id)
@@ -771,19 +728,171 @@ fn session_rm(resolved: &Pillbox, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn session_send(resolved: &Pillbox, id: &str, text: &str) -> Result<()> {
-    let sent = send(resolved, id, text)?;
-    match sent.target {
-        crate::contract::InputTarget::Agent => {
-            eprintln!("pillbox: sent prompt to session `{}`", sent.session_id)
+fn session_send(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<u64>,
+) -> Result<()> {
+    let s = session::resolve(resolved, id)?;
+    // A PTY agent's input from the CLI is keystrokes (a key, a partial line), not a turn.
+    if s.integration() != Integration::Server {
+        if invocation_id.is_some() || timeout.is_some() {
+            return Err(PillboxError::usage(
+                "session send",
+                format!(
+                    "session `{}` runs a PTY agent: `session send` writes its keystrokes \
+                     as-is, not as a turn, so it takes no --invocation-id or --timeout",
+                    s.id
+                ),
+            )
+            .into());
         }
-        _ => eprintln!(
+        let sent = send(resolved, &s.id, text)?;
+        eprintln!(
             "pillbox: sent {} byte(s) to session `{}`",
             text.len(),
             sent.session_id
-        ),
+        );
+        return Ok(());
+    }
+    let turn = turn(
+        resolved,
+        &s.id,
+        text,
+        invocation_id,
+        timeout.map(std::time::Duration::from_secs),
+    )?;
+    let status = serde_json::to_value(turn.record.status)?;
+    let status = status.as_str().unwrap_or("unknown");
+    if turn.reused {
+        eprintln!(
+            "pillbox: turn `{}` of session `{}` was already sent: {status} (not sent again)",
+            turn.record.invocation_id, s.id
+        );
+    } else {
+        eprintln!(
+            "pillbox: turn `{}` of session `{}`: {status}",
+            turn.record.invocation_id, s.id
+        );
+    }
+    if turn.record.status != crate::invocation::Status::Completed {
+        return Err(PillboxError::runtime(
+            "session send",
+            format!(
+                "turn `{}` ended {status}: {}",
+                turn.record.invocation_id, turn.record.detail
+            ),
+        )
+        .with_next(format!(
+            "pillbox session send {} {text:?} --invocation-id {}  # reads the same record, never re-prompts",
+            s.id, turn.record.invocation_id
+        ))
+        .into());
     }
     Ok(())
+}
+
+/// One turn of a session: the invocation that sends `text` and ends when the
+/// agent goes idle, finishes or fails.
+#[derive(Debug)]
+pub(crate) struct Turn {
+    /// The invocation's record, terminal unless this process lost it.
+    pub(crate) record: crate::invocation::Record,
+    /// The invocation id was already claimed with this text: its record was
+    /// read back and nothing was sent.
+    pub(crate) reused: bool,
+}
+
+/// Drive one turn of session `id` as an invocation in the session's sequence
+/// (`sessions/<id>/invocations/`). `text` is delivered exactly as [`send`]
+/// delivers it; the turn ends at the §0 event that ends the agent's work.
+/// This process owns the invocation from claim until the turn ends; re-driving the same
+/// `invocation_id` with the same text reads its record back and never prompts
+/// the agent twice, and a different text under that id is refused.
+pub(crate) fn turn(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<Turn> {
+    turn_via(resolved, id, text, invocation_id, timeout, |s, bytes| {
+        sandbox::live_session(s)?.send(resolved, bytes)
+    })
+}
+
+/// [`turn`] with the delivery step passed in (tests deliver without a VM).
+fn turn_via(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<std::time::Duration>,
+    deliver: impl FnOnce(&session::Session, &[u8]) -> Result<()>,
+) -> Result<Turn> {
+    use crate::invocation::{Claim, Status};
+    let s = session::resolve(resolved, id)?;
+    let store = session::invocations(resolved, &s.id)?;
+    let invocation_id = invocation_id
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().simple().to_string());
+    let request = serde_json::json!({ "session": s.id, "input": text }).to_string();
+    let mut owned = match store.claim(&invocation_id, &request)? {
+        Claim::Owned(owned) => owned,
+        Claim::Reused(record) => {
+            return Ok(Turn {
+                record,
+                reused: true,
+            })
+        }
+        Claim::Conflict { .. } => {
+            return Err(PillboxError::usage(
+                "session send",
+                format!(
+                    "turn `{invocation_id}` of session `{}` was sent with a different input",
+                    s.id
+                ),
+            )
+            .into())
+        }
+    };
+    owned.running(serde_json::Value::Null)?;
+    // The turn's events are those after the log tail taken before delivery: a delivery
+    // (managed) may append the whole turn, its end included, before it returns.
+    let boundary = crate::events::log::SessionLog::open(resolved, &s.id)?.last_seq();
+    // A turn's end is the §0 event that ends it; delivering it is not the end.
+    let (status, detail) = match send_via(resolved, &s.id, text, deliver) {
+        Err(error) => (
+            Status::Failed,
+            serde_json::json!({ "reason": "not_delivered", "error": format!("{error:#}") }),
+        ),
+        Ok(_) => match stream::wait_idle(resolved, &s.id, timeout, Some(boundary + 1)) {
+            Ok(end) => {
+                let (status, reason) = match end.kind {
+                    stream::TurnEndKind::Idle => (Status::Completed, "awaiting_input"),
+                    stream::TurnEndKind::Stalled => (Status::Failed, "agent_error"),
+                    stream::TurnEndKind::Finished => (Status::Completed, "run_finished"),
+                    stream::TurnEndKind::Failed => (Status::Failed, "run_failed"),
+                };
+                (
+                    status,
+                    serde_json::json!({ "reason": reason, "seq": end.seq }),
+                )
+            }
+            // Delivered but never seen to end: the agent may still be working.
+            Err(error) => (
+                Status::Interrupted,
+                serde_json::json!({ "reason": "end_not_observed", "error": format!("{error:#}") }),
+            ),
+        },
+    };
+    owned.finish(status, detail)?;
+    Ok(Turn {
+        record: owned.record().clone(),
+        reused: false,
+    })
 }
 
 /// Where a [`send`] delivered its input.
@@ -791,8 +900,6 @@ fn session_send(resolved: &Pillbox, id: &str, text: &str) -> Result<()> {
 pub(crate) struct Sent {
     /// The full id the given id/prefix resolved to.
     pub(crate) session_id: String,
-    /// `Agent` for a server agent's prompt API, `Pty` for raw keystrokes.
-    pub(crate) target: crate::contract::InputTarget,
 }
 
 /// Drive a running session with `text` and record it on the §0 log as an
@@ -828,10 +935,7 @@ fn send_via(
     };
     // Every delivered input is recorded on the §0 log as an attributed `Input`.
     record_input(resolved, &s.id, text, target);
-    Ok(Sent {
-        session_id: s.id,
-        target,
-    })
+    Ok(Sent { session_id: s.id })
 }
 
 /// Record `session send` as a durable, attributed §0 [`Input`](crate::contract::Input)
@@ -904,7 +1008,14 @@ fn session_pull(resolved: &Pillbox, id: &str, to: Option<&std::path::Path>) -> R
             .map_err(|e| PillboxError::runtime("session pull", format!("resolve cwd: {e}")))?
             .join(format!("session-{}", session.id)),
     };
-    match rehydrate_result(resolved, &session, &target, "session pull")? {
+    let result = session::result_snapshot_of(resolved, &session)?;
+    match rehydrate_result(
+        &session,
+        result.as_deref(),
+        resolved,
+        &target,
+        "session pull",
+    )? {
         RehydrateSource::Snapshot(handle) => println!(
             "pillbox: ✓ restored session `{}` (snapshot `{}`) into {}",
             session.id,
@@ -939,7 +1050,8 @@ pub(crate) enum RehydrateSource {
 ///
 /// Two recovery sources, in priority order:
 ///   1. `result_snapshot` — the agent pushed its result tree into the rustic
-///      repo (set by `session done --result-snapshot`). Snapshot-backed,
+///      repo, and the run's terminal event names it (`session done
+///      --result-snapshot`, or a managed run's finish). Snapshot-backed,
 ///      survives `session rm`. The canonical path.
 ///   2. The live backend workspace clone — a libkrun server/detached session
 ///      runs headless against a CoW clone that nothing ever snapshots (no
@@ -948,17 +1060,18 @@ pub(crate) enum RehydrateSource {
 ///      alive (it lives until `session rm`) copy them out directly. No rustic
 ///      push — this works for the global pillbox too (which owns no repo).
 pub(crate) fn rehydrate_result(
-    resolved: &Pillbox,
     session: &session::Session,
+    result_snapshot: Option<&str>,
+    resolved: &Pillbox,
     target: &std::path::Path,
     action: &'static str,
 ) -> Result<RehydrateSource> {
     use crate::workspace::{SnapshotHandle, WorkspaceBackend};
-    if let Some(handle_str) = session.result_snapshot.as_ref() {
+    if let Some(handle_str) = result_snapshot {
         let backend = resolved.workspace()?;
         std::fs::create_dir_all(target)
             .map_err(|e| PillboxError::runtime(action, format!("create {target:?}: {e}")))?;
-        let handle = SnapshotHandle::new(handle_str.clone());
+        let handle = SnapshotHandle::new(handle_str.to_string());
         backend.pull(target, Some(&handle))?;
         return Ok(RehydrateSource::Snapshot(handle));
     }
@@ -1458,19 +1571,20 @@ pub(crate) fn score(resolved: &Pillbox, id: &str, request: &ScoreRequest) -> Res
     let grade_dir: std::path::PathBuf = if let Some(ws) = workspace {
         ws.to_path_buf()
     } else {
-        let handle_str = snapshot
-            .map(str::to_string)
-            .or_else(|| session.result_snapshot.clone())
-            .ok_or_else(|| {
-                PillboxError::usage(
-                    "session score",
-                    format!("session `{}` has no result_snapshot to grade", session.id),
-                )
-                .with_next(format!(
-                    "pillbox session score {} --cmd \"…\" --workspace DIR",
-                    session.id
-                ))
-            })?;
+        let handle_str = match snapshot {
+            Some(snapshot) => Some(snapshot.to_string()),
+            None => session::result_snapshot_of(resolved, &session)?,
+        }
+        .ok_or_else(|| {
+            PillboxError::usage(
+                "session score",
+                format!("session `{}` has no result_snapshot to grade", session.id),
+            )
+            .with_next(format!(
+                "pillbox session score {} --cmd \"…\" --workspace DIR",
+                session.id
+            ))
+        })?;
         let tmp = tempfile::tempdir()
             .map_err(|e| PillboxError::runtime("session score", format!("temp dir: {e}")))?;
         resolved
@@ -1634,26 +1748,18 @@ fn session_done(
     // can't make us emit a multi-megabyte "id" field.
     validate_session_id(id)?;
     // Two paths sharing a CLI surface:
-    //   - host-side: registry has the record. Persist
-    //     `--result-snapshot` onto it so later `session pull <id>`
-    //     can rehydrate without round-tripping through the event
-    //     stream.
-    //   - sandbox-side: no record locally (the host owns it). Persist
-    //     is skipped; the event still fires with the snapshot in the
-    //     payload, and an orchestrator's webhook listener can call
-    //     `session done` on the host to update the registry there.
+    //   - host-side: registry has the record. The terminal line in the
+    //     host's lifecycle sink carries `--result-snapshot`, which is
+    //     where `session pull <id>` finds it.
+    //   - sandbox-side: no record locally (the host owns it). The event
+    //     fires with the snapshot in the payload, and an orchestrator's
+    //     webhook listener can call `session done` on the host to record
+    //     it there.
     //
     // `Option<Session>` carries the host-vs-sandbox distinction
     // through the event-emit boundary cleanly — no empty-string
     // stub-detection hack, no "is this real?" probes downstream.
-    let mut record = session::read(resolved, id)?;
-    if let (Some(snap), Some(s)) = (&result_snapshot, &mut record) {
-        s.result_snapshot = Some(snap.clone());
-        // Best-effort: a write failure here doesn't void the event.
-        if let Err(e) = session::write(resolved, s) {
-            eprintln!("pillbox: warning: result_snapshot not persisted to session record: {e}");
-        }
-    }
+    let record = session::read(resolved, id)?;
     let event = match status {
         DoneStatus::Ok => events::EventType::SessionCompleted {
             exit_code,
@@ -1667,7 +1773,8 @@ fn session_done(
             result_snapshot,
         },
     };
-    events::emit_session_event(resolved, event, id, record.as_ref());
+    // The terminal event is the run's outcome and result snapshot; the record is never rewritten.
+    events::record_session_end(resolved, event, id, record.as_ref())?;
     let label = match status {
         DoneStatus::Ok => "completed",
         DoneStatus::Failed => "failed",
@@ -1898,6 +2005,7 @@ mod tests {
 
         let v = session_json_with_status(
             &s,
+            &session::RunFacts::default(),
             events::status::SessionStatus::NeedsInput,
             Some(&served),
             Some(&limits),
@@ -1997,10 +2105,7 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(delivered, [(s.id.clone(), b"fix it".to_vec())]);
-                assert_eq!(
-                    (sent.session_id.as_str(), sent.target),
-                    (s.id.as_str(), target)
-                );
+                assert_eq!(sent.session_id, s.id);
                 let events = crate::events::log::SessionLog::open(&pb, &s.id)
                     .unwrap()
                     .read_from(0)
@@ -2013,6 +2118,165 @@ mod tests {
                     events[0].payload
                 );
             }
+        });
+    }
+
+    /// A session whose backend is unreachable, so a wait reads the existing log
+    /// with no tailer and no VM.
+    fn turn_fixture(pb: &Pillbox, id: &str) -> session::Session {
+        let mut s = session::Session::test_fixture();
+        s.id = id.into();
+        s.substrate = crate::sandbox::Substrate::from_legacy("e2b", "sb-1");
+        session::write(pb, &s).unwrap();
+        s
+    }
+
+    /// Append the agent's idle signal once the turn's input is on the log.
+    fn go_idle_after_input(pb: &Pillbox, id: &str) -> std::thread::JoinHandle<()> {
+        use crate::contract::{AttentionReason, AttentionRequired, Event, Payload};
+        let (pb, id) = (pb.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut log = crate::events::log::SessionLog::open(&pb, &id).unwrap();
+            while !log
+                .read_from(0)
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev.payload, Payload::Input(_)))
+            {
+                assert!(std::time::Instant::now() < deadline, "input never logged");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            log.append(&[Event::session(
+                &id,
+                Payload::AttentionRequired(AttentionRequired {
+                    reason: AttentionReason::NeedsInput,
+                    message: String::new(),
+                }),
+            )])
+            .unwrap();
+        })
+    }
+
+    #[test]
+    fn a_turn_ends_completed_when_the_agent_goes_idle_and_a_retry_reuses_it() {
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-idle", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnidle");
+            let idle = go_idle_after_input(&pb, &s.id);
+            let turn = turn_via(&pb, &s.id, "fix it", Some("t1"), None, |_, _| Ok(())).unwrap();
+            idle.join().unwrap();
+            assert!(!turn.reused);
+            assert_eq!(turn.record.status, Status::Completed);
+            assert_eq!(turn.record.detail["reason"], "awaiting_input");
+
+            // The same id and input is the recorded turn: nothing is delivered again.
+            let again = turn_via(&pb, &s.id, "fix it", Some("t1"), None, |_, _| {
+                panic!("a reused turn must not deliver")
+            })
+            .unwrap();
+            assert!(again.reused);
+            assert_eq!(again.record.status, Status::Completed);
+
+            // The same id with another input is a different request.
+            let conflict = turn_via(&pb, &s.id, "other", Some("t1"), None, |_, _| {
+                panic!("a conflicting turn must not deliver")
+            });
+            assert!(conflict.is_err());
+        });
+    }
+
+    #[test]
+    fn a_turn_whose_delivery_logs_its_whole_end_completes() {
+        use crate::contract::{AttentionReason, AttentionRequired, Event, Payload};
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-sync", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnsync");
+            // A managed delivery appends the turn's evidence, its end included, before it returns.
+            let turn = turn_via(
+                &pb,
+                &s.id,
+                "fix it",
+                None,
+                Some(std::time::Duration::from_secs(10)),
+                |to, _| {
+                    let mut log = crate::events::log::SessionLog::open(&pb, &to.id)?;
+                    log.append(&[Event::session(
+                        &to.id,
+                        Payload::AttentionRequired(AttentionRequired {
+                            reason: AttentionReason::NeedsInput,
+                            message: String::new(),
+                        }),
+                    )])?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(turn.record.status, Status::Completed);
+            assert_eq!(turn.record.detail["reason"], "awaiting_input");
+        });
+    }
+
+    #[test]
+    fn a_turn_the_agent_stops_on_an_error_fails() {
+        use crate::contract::Event;
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-stalled", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnstall");
+            // What OpenCode's mapper makes of a failed execution ends the turn.
+            let stalled = crate::events::opencode::EventMapper::new().on_event(&serde_json::json!({
+                "id": "evt_x", "created": 1, "type": "session.execution.failed",
+                "data": {"sessionID": "s", "error": {"type": "provider.error", "message": "Model unavailable"}},
+            }));
+            assert!(!stalled.is_empty());
+            let turn = turn_via(
+                &pb,
+                &s.id,
+                "fix it",
+                None,
+                Some(std::time::Duration::from_secs(10)),
+                |to, _| {
+                    let mut log = crate::events::log::SessionLog::open(&pb, &to.id)?;
+                    let events: Vec<_> = stalled
+                        .iter()
+                        .cloned()
+                        .map(|p| Event::session(&to.id, p))
+                        .collect();
+                    log.append(&events)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(turn.record.status, Status::Failed);
+            assert_eq!(turn.record.detail["reason"], "agent_error");
+        });
+    }
+
+    #[test]
+    fn a_turn_not_delivered_fails_and_one_never_seen_to_end_is_interrupted() {
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-unfinished", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnends");
+            let failed =
+                turn_via(&pb, &s.id, "x", None, None, |_, _| anyhow::bail!("no VM")).unwrap();
+            assert_eq!(failed.record.status, Status::Failed);
+            assert_eq!(failed.record.detail["reason"], "not_delivered");
+
+            let waited = turn_via(
+                &pb,
+                &s.id,
+                "y",
+                None,
+                Some(std::time::Duration::from_millis(200)),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(waited.record.status, Status::Interrupted);
+            assert_eq!(waited.record.detail["reason"], "end_not_observed");
         });
     }
 

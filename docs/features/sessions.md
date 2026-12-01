@@ -21,6 +21,9 @@ tests:
   - "src/session.rs:the_attach_lease_has_one_holder_and_ends_with_it"
   - "src/commands/session/mod.rs:a_turn_ends_completed_when_the_agent_goes_idle_and_a_retry_reuses_it"
   - "src/commands/session/mod.rs:a_turn_not_delivered_fails_and_one_never_seen_to_end_is_interrupted"
+  - "src/commands/session/mod.rs:a_turn_whose_delivery_logs_its_whole_end_completes"
+  - "src/commands/session/mod.rs:a_turn_the_agent_stops_on_an_error_fails"
+  - "src/events/status.rs:a_later_terminal_line_without_a_snapshot_keeps_the_recorded_one"
   - "src/events/log.rs:concurrent_appenders_get_unique_contiguous_seqs"
   - "tests/attach.rs:direct_socket_attach_carries_agent_output"
   - "src/contract.rs:contract_schema_is_current"
@@ -55,7 +58,7 @@ Users can inspect and drive sessions, replay attributed events, read artifacts/c
 ## Gotchas
 
 - A session record is written once, at launch, and never rewritten. Who is attached is the attach lease (`flock` on `sessions/<id>/attach.lock`, `session::attach_lease`/`attached_pid`), and a run's outcome and result snapshot are its terminal lifecycle event (`events::record_session_end`, read by `events::status::terminal_outcomes`). Records that still carry `attached_pid`/`result_snapshot` read the same: the pid is ignored, the snapshot is used when no terminal event names one.
-- A turn ends at the §0 event that ends the agent's work (idle, finished, failed), not when its input is delivered. A turn delivered but not seen to end (timeout, lost tailer) is `interrupted`, not failed: the agent may still be working, so a retry with the same `--invocation-id` reports it rather than sending again. The `session send` process owns the turn's claim; killing it marks the turn interrupted.
+- A turn is the §0 events after the log tail taken before its input is delivered (a managed delivery appends the whole turn, end included, before it returns), and it ends at the first that ends the agent's work: awaiting input (completed), stopped on an error (`AttentionRequired{ErrorStalled}`, failed `agent_error`), run finished or failed. Delivering it is not the end. A turn delivered but not seen to end (timeout, lost tailer) is `interrupted`, not failed: the agent may still be working, so a retry with the same `--invocation-id` reports it rather than sending again. The `session send` process owns the turn's claim; killing it marks the turn interrupted.
 
 - The local registry/log is scoped to the selected pillbox; use the project directory or `--pillbox`.
 - Local log/WS subscription does not imply a managed replay broker. Managed returned evidence is copied into the local log.

@@ -187,23 +187,30 @@ pub(crate) fn terminal_outcomes(pb: &Pillbox) -> Result<HashMap<String, Terminal
         let Ok(parsed) = serde_json::from_str::<LifecycleLine>(line) else {
             continue;
         };
+        if parsed.session_id.is_empty() {
+            continue;
+        }
+        // A later terminal line that names no snapshot keeps the run's recorded one.
+        let result_snapshot = parsed.result_snapshot.or_else(|| {
+            out.get(&parsed.session_id)
+                .and_then(Terminal::result_snapshot)
+                .map(str::to_string)
+        });
         let outcome = match parsed.event.as_str() {
             "session.completed" => Terminal::Done {
                 exit_code: parsed.exit_code,
                 at: parsed.ended_at,
-                result_snapshot: parsed.result_snapshot,
+                result_snapshot,
             },
             "session.failed" => Terminal::Failed {
                 reason: parsed.reason.unwrap_or_default(),
                 exit_code: parsed.exit_code,
                 at: parsed.ended_at,
-                result_snapshot: parsed.result_snapshot,
+                result_snapshot,
             },
             _ => continue,
         };
-        if !parsed.session_id.is_empty() {
-            out.insert(parsed.session_id, outcome);
-        }
+        out.insert(parsed.session_id, outcome);
     }
     Ok(out)
 }
@@ -562,6 +569,28 @@ mod tests {
                 SessionStatus::Failed
             );
             assert_eq!(derive(&pb, &s, Some(&done)).unwrap(), SessionStatus::Done);
+        });
+    }
+
+    #[test]
+    fn a_later_terminal_line_without_a_snapshot_keeps_the_recorded_one() {
+        with_isolated_home("status-repeat-done", || {
+            let pb = crate::pillbox::global();
+            let done = |snap: Option<&str>| crate::events::EventType::SessionCompleted {
+                exit_code: Some(0),
+                trace_path: None,
+                result_snapshot: snap.map(str::to_string),
+            };
+            crate::events::record_session_end(&pb, done(Some("snap-1")), "dddd11112222", None)
+                .unwrap();
+            crate::events::record_session_end(&pb, done(None), "dddd11112222", None).unwrap();
+            let outcomes = terminal_outcomes(&pb).unwrap();
+            assert_eq!(outcomes["dddd11112222"].result_snapshot(), Some("snap-1"));
+            // A later line that names a snapshot replaces it.
+            crate::events::record_session_end(&pb, done(Some("snap-2")), "dddd11112222", None)
+                .unwrap();
+            let outcomes = terminal_outcomes(&pb).unwrap();
+            assert_eq!(outcomes["dddd11112222"].result_snapshot(), Some("snap-2"));
         });
     }
 

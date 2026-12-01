@@ -859,16 +859,20 @@ fn turn_via(
         }
     };
     owned.running(serde_json::Value::Null)?;
+    // The turn's events are those after the log tail taken before delivery: a delivery
+    // (managed) may append the whole turn, its end included, before it returns.
+    let boundary = crate::events::log::SessionLog::open(resolved, &s.id)?.last_seq();
     // A turn's end is the §0 event that ends it; delivering it is not the end.
     let (status, detail) = match send_via(resolved, &s.id, text, deliver) {
         Err(error) => (
             Status::Failed,
             serde_json::json!({ "reason": "not_delivered", "error": format!("{error:#}") }),
         ),
-        Ok(_) => match stream::wait_idle(resolved, &s.id, timeout, None) {
+        Ok(_) => match stream::wait_idle(resolved, &s.id, timeout, Some(boundary + 1)) {
             Ok(end) => {
                 let (status, reason) = match end.kind {
                     stream::TurnEndKind::Idle => (Status::Completed, "awaiting_input"),
+                    stream::TurnEndKind::Stalled => (Status::Failed, "agent_error"),
                     stream::TurnEndKind::Finished => (Status::Completed, "run_finished"),
                     stream::TurnEndKind::Failed => (Status::Failed, "run_failed"),
                 };
@@ -2180,6 +2184,74 @@ mod tests {
                 panic!("a conflicting turn must not deliver")
             });
             assert!(conflict.is_err());
+        });
+    }
+
+    #[test]
+    fn a_turn_whose_delivery_logs_its_whole_end_completes() {
+        use crate::contract::{AttentionReason, AttentionRequired, Event, Payload};
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-sync", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnsync");
+            // A managed delivery appends the turn's evidence, its end included, before it returns.
+            let turn = turn_via(
+                &pb,
+                &s.id,
+                "fix it",
+                None,
+                Some(std::time::Duration::from_secs(10)),
+                |to, _| {
+                    let mut log = crate::events::log::SessionLog::open(&pb, &to.id)?;
+                    log.append(&[Event::session(
+                        &to.id,
+                        Payload::AttentionRequired(AttentionRequired {
+                            reason: AttentionReason::NeedsInput,
+                            message: String::new(),
+                        }),
+                    )])?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(turn.record.status, Status::Completed);
+            assert_eq!(turn.record.detail["reason"], "awaiting_input");
+        });
+    }
+
+    #[test]
+    fn a_turn_the_agent_stops_on_an_error_fails() {
+        use crate::contract::Event;
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-stalled", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnstall");
+            // What OpenCode's mapper makes of a failed execution ends the turn.
+            let stalled = crate::events::opencode::EventMapper::new().on_event(&serde_json::json!({
+                "id": "evt_x", "created": 1, "type": "session.execution.failed",
+                "data": {"sessionID": "s", "error": {"type": "provider.error", "message": "Model unavailable"}},
+            }));
+            assert!(!stalled.is_empty());
+            let turn = turn_via(
+                &pb,
+                &s.id,
+                "fix it",
+                None,
+                Some(std::time::Duration::from_secs(10)),
+                |to, _| {
+                    let mut log = crate::events::log::SessionLog::open(&pb, &to.id)?;
+                    let events: Vec<_> = stalled
+                        .iter()
+                        .cloned()
+                        .map(|p| Event::session(&to.id, p))
+                        .collect();
+                    log.append(&events)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(turn.record.status, Status::Failed);
+            assert_eq!(turn.record.detail["reason"], "agent_error");
         });
     }
 

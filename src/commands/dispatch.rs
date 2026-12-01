@@ -1779,10 +1779,16 @@ impl WorkerDriver for SessionDriver<'_> {
             None,
             Some(std::time::Duration::from_secs(turn_timeout_secs())),
         )?;
-        // A turn whose run failed is still graded; one never delivered or never seen to end is not.
+        // A turn the agent ended, even on an error, is graded; one never delivered or never
+        // seen to end is not.
         match turn.record.status {
             crate::invocation::Status::Completed => Ok(()),
-            crate::invocation::Status::Failed if turn.record.detail["reason"] == "run_failed" => {
+            crate::invocation::Status::Failed
+                if matches!(
+                    turn.record.detail["reason"].as_str(),
+                    Some("run_failed" | "agent_error")
+                ) =>
+            {
                 Ok(())
             }
             status => bail!(

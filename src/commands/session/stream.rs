@@ -314,6 +314,9 @@ pub(crate) struct TurnEnd {
 pub(crate) enum TurnEndKind {
     /// The agent ended its turn and awaits input.
     Idle,
+    /// The agent stopped its turn on an error (model unavailable, interrupted)
+    /// and awaits input; its run goes on.
+    Stalled,
     /// The agent's run finished.
     Finished,
     /// The agent's run failed.
@@ -321,10 +324,14 @@ pub(crate) enum TurnEndKind {
 }
 
 impl TurnEnd {
-    // A turn ends on exactly these events: attention (awaiting input), run finished, run failed.
+    // A turn ends on exactly these events: attention (awaiting input, or stalled on an
+    // error), run finished, run failed.
     fn of(payload: &crate::contract::Payload, seq: u64) -> Option<Self> {
-        use crate::contract::Payload;
+        use crate::contract::{AttentionReason, Payload};
         let kind = match payload {
+            Payload::AttentionRequired(a) if a.reason == AttentionReason::ErrorStalled => {
+                TurnEndKind::Stalled
+            }
             Payload::AttentionRequired(_) => TurnEndKind::Idle,
             Payload::RunFinished(_) => TurnEndKind::Finished,
             Payload::RunFailed(_) => TurnEndKind::Failed,

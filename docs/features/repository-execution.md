@@ -4,7 +4,7 @@ paths:
   - "src/commands/execution.rs"
   - "src/execution/mod.rs"
   - "src/execution/microvm/local.rs"
-  - "src/execution/store.rs"
+  - "src/invocation.rs"
   - "src/execution/snapshot.rs"
   - "src/execution/files.rs"
   - "src/execution/native.rs"
@@ -18,11 +18,11 @@ paths:
   - "scripts/smoke/repository-execution.sh"
 entry:
   - "src/commands/execution.rs:dispatch"
-  - "src/execution/store.rs:InvocationStore"
+  - "src/invocation.rs:InvocationStore"
   - "src/execution/microvm/local.rs:execute"
 tests:
-  - "src/execution/store.rs:duplicate_never_gets_ownership_and_changed_request_conflicts"
-  - "src/execution/store.rs:owner_loss_is_interrupted_even_before_first_launch"
+  - "src/invocation.rs:duplicate_never_gets_ownership_and_changed_request_conflicts"
+  - "src/invocation.rs:owner_loss_is_interrupted_even_before_first_launch"
   - "scripts/smoke/repository-execution/test_smoke.py"
 ---
 
@@ -42,7 +42,7 @@ An engine caller binds one invocation to an exact committed repository, bounded 
 
 ## Driving it with the repository harness
 
-`python3 -m unittest discover -s scripts/smoke/repository-execution -p "test_*.py" -v` verifies fixture preparation, integrity checks and evidence inspection offline. `cargo test --no-default-features execution::store::tests` checks duplicate/conflict, owner-loss and cancellation behavior with durable local files. Live invocation needs the separate prerequisites and explicit live mode in the [smoke guide](../../scripts/smoke/repository-execution/README.md); offline fixture success is not a live receipt.
+`python3 -m unittest discover -s scripts/smoke/repository-execution -p "test_*.py" -v` verifies fixture preparation, integrity checks and evidence inspection offline. `cargo test --no-default-features invocation::tests` checks duplicate/conflict, owner-loss and cancellation behavior with durable local files. Live invocation needs the separate prerequisites and explicit live mode in the [smoke guide](../../scripts/smoke/repository-execution/README.md); offline fixture success is not a live receipt.
 
 ## Gotchas
 

@@ -19,9 +19,9 @@ use serde_json::{json, Value};
 
 use super::digest;
 use super::evidence::ExecutionEvidence;
-use super::store::OwnedInvocation;
 use super::usage::TurnUsage;
 use crate::contract::{Custom, Payload};
+use crate::invocation::OwnedInvocation;
 use crate::pillbox::Pillbox;
 use crate::startup::StartupTimer;
 
@@ -702,7 +702,7 @@ fn check_live(owner: &OwnedInvocation, deadline: Instant) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::store::{Claim, InvocationStore};
+    use crate::invocation::{Claim, InvocationStore};
     use crate::pillbox::Scope;
 
     const PI_TEXT: &str = include_str!("fixtures/pi-1.0.2-text.jsonl");

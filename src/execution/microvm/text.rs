@@ -10,12 +10,12 @@ use crate::contract::{Custom, Payload};
 use crate::execution::evidence::ExecutionEvidence;
 use crate::execution::native::{self, NativeLimits};
 use crate::execution::protocol::{self, CodexProfile};
-use crate::execution::store::OwnedInvocation;
 use crate::execution::usage::TurnUsage;
 use crate::execution::{
     digest, valid_digest, ArtifactRef, EvidenceRef, HarnessTransport, ModelProfile,
     SessionIdentity, TextOutputFormat,
 };
+use crate::invocation::OwnedInvocation;
 use crate::pillbox::Pillbox;
 use crate::sandbox::libkrun::repository::{self, BuilderInput, VmLimits};
 use crate::startup::StartupTimer;
@@ -620,8 +620,8 @@ pub(crate) fn check_live(owner: &OwnedInvocation, deadline: Instant) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::store::{Claim, InvocationStore, Status};
     use crate::execution::TeardownUnconfirmed;
+    use crate::invocation::{Claim, InvocationStore, Status};
     use crate::pillbox::Scope;
 
     fn request() -> TextRequest {

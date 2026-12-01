@@ -19,6 +19,8 @@ tests:
   - "tests/session.rs:session_done_records_the_result_snapshot_on_its_terminal_event"
   - "tests/session.rs:a_pid_no_live_attach_holds_is_never_signalled"
   - "src/session.rs:the_attach_lease_has_one_holder_and_ends_with_it"
+  - "src/commands/session/mod.rs:a_turn_ends_completed_when_the_agent_goes_idle_and_a_retry_reuses_it"
+  - "src/commands/session/mod.rs:a_turn_not_delivered_fails_and_one_never_seen_to_end_is_interrupted"
   - "src/events/log.rs:concurrent_appenders_get_unique_contiguous_seqs"
   - "tests/attach.rs:direct_socket_attach_carries_agent_output"
   - "src/contract.rs:contract_schema_is_current"
@@ -39,11 +41,12 @@ Users can inspect and drive sessions, replay attributed events, read artifacts/c
 - Registry lookup, prefix resolution, status, completion, labels and expiry/pruning.
 - Durable sequenced events, transcript adapters, blobs and read-side exporters.
 - Input/send, local subscription/watch, PTY transport and detach/reattach.
-- Typed in-process session calls (`send`, `stream::wait_idle`, `workspace_of`, `score`, `rehydrate_result`) that the CLI handlers render; their `--json` output is one client, not the API.
+- Turns: each turn of a session is a sealed invocation in `sessions/<id>/invocations/` (`session::turn`, the same `invocation::InvocationStore` text execution uses), retryable by `--invocation-id`.
+- Typed in-process session calls (`turn`, `send`, `stream::wait_idle`, `workspace_of`, `score`, `rehydrate_result`) that the CLI handlers render; their `--json` output is one client, not the API.
 
 ## How to get to it (user POV)
 
-`pillbox session list --json` locates an ID. `pillbox session info ID --json` inspects it; `pillbox session log ID` reads evidence and `pillbox session cost ID --json` reports measured usage. For a live server-agent session, `pillbox session send ID "next task"` drives the next turn; PTY agents receive bytes as-is and need a trailing newline/return to submit.
+`pillbox session list --json` locates an ID. `pillbox session info ID --json` inspects it; `pillbox session log ID` reads evidence and `pillbox session cost ID --json` reports measured usage. For a live server-agent session, `pillbox session send ID "next task"` drives the next turn and returns when it ends, printing the turn's id; pass `--invocation-id ID` to make a retry reuse that turn instead of sending again. PTY agents receive bytes as-is (no turn) and need a trailing newline/return to submit.
 
 ## Driving it with the repository harness
 
@@ -52,6 +55,7 @@ Users can inspect and drive sessions, replay attributed events, read artifacts/c
 ## Gotchas
 
 - A session record is written once, at launch, and never rewritten. Who is attached is the attach lease (`flock` on `sessions/<id>/attach.lock`, `session::attach_lease`/`attached_pid`), and a run's outcome and result snapshot are its terminal lifecycle event (`events::record_session_end`, read by `events::status::terminal_outcomes`). Records that still carry `attached_pid`/`result_snapshot` read the same: the pid is ignored, the snapshot is used when no terminal event names one.
+- A turn ends at the §0 event that ends the agent's work (idle, finished, failed), not when its input is delivered. A turn delivered but not seen to end (timeout, lost tailer) is `interrupted`, not failed: the agent may still be working, so a retry with the same `--invocation-id` reports it rather than sending again. The `session send` process owns the turn's claim; killing it marks the turn interrupted.
 
 - The local registry/log is scoped to the selected pillbox; use the project directory or `--pillbox`.
 - Local log/WS subscription does not imply a managed replay broker. Managed returned evidence is copied into the local log.

@@ -516,6 +516,13 @@ pub(crate) fn delete(pb: &Pillbox, id: &str) -> Result<()> {
     SessionRegistry::delete(pb, id).map(|_| ())
 }
 
+/// The session's turns: the invocations under `sessions/<id>/invocations/`,
+/// one per turn of a server agent, in the one run lifecycle text and
+/// repository execution use.
+pub(crate) fn invocations(pb: &Pillbox, id: &str) -> Result<crate::invocation::InvocationStore> {
+    crate::invocation::InvocationStore::new(&session_dir(pb, id)?.join("invocations"))
+}
+
 /// The file whose `flock` is a session's attach lease.
 const ATTACH_LOCK: &str = "attach.lock";
 

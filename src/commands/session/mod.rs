@@ -166,7 +166,12 @@ pub(crate) fn dispatch(resolved: &Pillbox, action: SessionAction) -> Result<()> 
         SessionAction::Attach { id } => session_attach(resolved, &id),
         SessionAction::Detach { id } => session_detach(resolved, &id),
         SessionAction::Rm { id } => session_rm(resolved, &id),
-        SessionAction::Send { id, text } => session_send(resolved, &id, &text),
+        SessionAction::Send {
+            id,
+            text,
+            invocation_id,
+            timeout,
+        } => session_send(resolved, &id, &text, invocation_id.as_deref(), timeout),
         SessionAction::Annotate { id, text, anchor } => {
             session_annotate(resolved, &id, &text, anchor.as_deref())
         }
@@ -723,19 +728,167 @@ fn session_rm(resolved: &Pillbox, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn session_send(resolved: &Pillbox, id: &str, text: &str) -> Result<()> {
-    let sent = send(resolved, id, text)?;
-    match sent.target {
-        crate::contract::InputTarget::Agent => {
-            eprintln!("pillbox: sent prompt to session `{}`", sent.session_id)
+fn session_send(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<u64>,
+) -> Result<()> {
+    let s = session::resolve(resolved, id)?;
+    // A PTY agent's input from the CLI is keystrokes (a key, a partial line), not a turn.
+    if s.integration() != Integration::Server {
+        if invocation_id.is_some() || timeout.is_some() {
+            return Err(PillboxError::usage(
+                "session send",
+                format!(
+                    "session `{}` runs a PTY agent: `session send` writes its keystrokes \
+                     as-is, not as a turn, so it takes no --invocation-id or --timeout",
+                    s.id
+                ),
+            )
+            .into());
         }
-        _ => eprintln!(
+        let sent = send(resolved, &s.id, text)?;
+        eprintln!(
             "pillbox: sent {} byte(s) to session `{}`",
             text.len(),
             sent.session_id
-        ),
+        );
+        return Ok(());
+    }
+    let turn = turn(
+        resolved,
+        &s.id,
+        text,
+        invocation_id,
+        timeout.map(std::time::Duration::from_secs),
+    )?;
+    let status = serde_json::to_value(turn.record.status)?;
+    let status = status.as_str().unwrap_or("unknown");
+    if turn.reused {
+        eprintln!(
+            "pillbox: turn `{}` of session `{}` was already sent: {status} (not sent again)",
+            turn.record.invocation_id, s.id
+        );
+    } else {
+        eprintln!(
+            "pillbox: turn `{}` of session `{}`: {status}",
+            turn.record.invocation_id, s.id
+        );
+    }
+    if turn.record.status != crate::invocation::Status::Completed {
+        return Err(PillboxError::runtime(
+            "session send",
+            format!(
+                "turn `{}` ended {status}: {}",
+                turn.record.invocation_id, turn.record.detail
+            ),
+        )
+        .with_next(format!(
+            "pillbox session send {} {text:?} --invocation-id {}  # reads the same record, never re-prompts",
+            s.id, turn.record.invocation_id
+        ))
+        .into());
     }
     Ok(())
+}
+
+/// One turn of a session: the invocation that sends `text` and ends when the
+/// agent goes idle, finishes or fails.
+#[derive(Debug)]
+pub(crate) struct Turn {
+    /// The invocation's record, terminal unless this process lost it.
+    pub(crate) record: crate::invocation::Record,
+    /// The invocation id was already claimed with this text: its record was
+    /// read back and nothing was sent.
+    pub(crate) reused: bool,
+}
+
+/// Drive one turn of session `id` as an invocation in the session's sequence
+/// (`sessions/<id>/invocations/`). `text` is delivered exactly as [`send`]
+/// delivers it; the turn ends at the §0 event that ends the agent's work.
+/// This process owns the invocation from claim until the turn ends; re-driving the same
+/// `invocation_id` with the same text reads its record back and never prompts
+/// the agent twice, and a different text under that id is refused.
+pub(crate) fn turn(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<std::time::Duration>,
+) -> Result<Turn> {
+    turn_via(resolved, id, text, invocation_id, timeout, |s, bytes| {
+        sandbox::live_session(s)?.send(resolved, bytes)
+    })
+}
+
+/// [`turn`] with the delivery step passed in (tests deliver without a VM).
+fn turn_via(
+    resolved: &Pillbox,
+    id: &str,
+    text: &str,
+    invocation_id: Option<&str>,
+    timeout: Option<std::time::Duration>,
+    deliver: impl FnOnce(&session::Session, &[u8]) -> Result<()>,
+) -> Result<Turn> {
+    use crate::invocation::{Claim, Status};
+    let s = session::resolve(resolved, id)?;
+    let store = session::invocations(resolved, &s.id)?;
+    let invocation_id = invocation_id
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().simple().to_string());
+    let request = serde_json::json!({ "session": s.id, "input": text }).to_string();
+    let mut owned = match store.claim(&invocation_id, &request)? {
+        Claim::Owned(owned) => owned,
+        Claim::Reused(record) => {
+            return Ok(Turn {
+                record,
+                reused: true,
+            })
+        }
+        Claim::Conflict { .. } => {
+            return Err(PillboxError::usage(
+                "session send",
+                format!(
+                    "turn `{invocation_id}` of session `{}` was sent with a different input",
+                    s.id
+                ),
+            )
+            .into())
+        }
+    };
+    owned.running(serde_json::Value::Null)?;
+    // A turn's end is the §0 event that ends it; delivering it is not the end.
+    let (status, detail) = match send_via(resolved, &s.id, text, deliver) {
+        Err(error) => (
+            Status::Failed,
+            serde_json::json!({ "reason": "not_delivered", "error": format!("{error:#}") }),
+        ),
+        Ok(_) => match stream::wait_idle(resolved, &s.id, timeout, None) {
+            Ok(end) => {
+                let (status, reason) = match end.kind {
+                    stream::TurnEndKind::Idle => (Status::Completed, "awaiting_input"),
+                    stream::TurnEndKind::Finished => (Status::Completed, "run_finished"),
+                    stream::TurnEndKind::Failed => (Status::Failed, "run_failed"),
+                };
+                (
+                    status,
+                    serde_json::json!({ "reason": reason, "seq": end.seq }),
+                )
+            }
+            // Delivered but never seen to end: the agent may still be working.
+            Err(error) => (
+                Status::Interrupted,
+                serde_json::json!({ "reason": "end_not_observed", "error": format!("{error:#}") }),
+            ),
+        },
+    };
+    owned.finish(status, detail)?;
+    Ok(Turn {
+        record: owned.record().clone(),
+        reused: false,
+    })
 }
 
 /// Where a [`send`] delivered its input.
@@ -743,8 +896,6 @@ fn session_send(resolved: &Pillbox, id: &str, text: &str) -> Result<()> {
 pub(crate) struct Sent {
     /// The full id the given id/prefix resolved to.
     pub(crate) session_id: String,
-    /// `Agent` for a server agent's prompt API, `Pty` for raw keystrokes.
-    pub(crate) target: crate::contract::InputTarget,
 }
 
 /// Drive a running session with `text` and record it on the §0 log as an
@@ -780,10 +931,7 @@ fn send_via(
     };
     // Every delivered input is recorded on the §0 log as an attributed `Input`.
     record_input(resolved, &s.id, text, target);
-    Ok(Sent {
-        session_id: s.id,
-        target,
-    })
+    Ok(Sent { session_id: s.id })
 }
 
 /// Record `session send` as a durable, attributed §0 [`Input`](crate::contract::Input)
@@ -1953,10 +2101,7 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(delivered, [(s.id.clone(), b"fix it".to_vec())]);
-                assert_eq!(
-                    (sent.session_id.as_str(), sent.target),
-                    (s.id.as_str(), target)
-                );
+                assert_eq!(sent.session_id, s.id);
                 let events = crate::events::log::SessionLog::open(&pb, &s.id)
                     .unwrap()
                     .read_from(0)
@@ -1969,6 +2114,97 @@ mod tests {
                     events[0].payload
                 );
             }
+        });
+    }
+
+    /// A session whose backend is unreachable, so a wait reads the existing log
+    /// with no tailer and no VM.
+    fn turn_fixture(pb: &Pillbox, id: &str) -> session::Session {
+        let mut s = session::Session::test_fixture();
+        s.id = id.into();
+        s.substrate = crate::sandbox::Substrate::from_legacy("e2b", "sb-1");
+        session::write(pb, &s).unwrap();
+        s
+    }
+
+    /// Append the agent's idle signal once the turn's input is on the log.
+    fn go_idle_after_input(pb: &Pillbox, id: &str) -> std::thread::JoinHandle<()> {
+        use crate::contract::{AttentionReason, AttentionRequired, Event, Payload};
+        let (pb, id) = (pb.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut log = crate::events::log::SessionLog::open(&pb, &id).unwrap();
+            while !log
+                .read_from(0)
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev.payload, Payload::Input(_)))
+            {
+                assert!(std::time::Instant::now() < deadline, "input never logged");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            log.append(&[Event::session(
+                &id,
+                Payload::AttentionRequired(AttentionRequired {
+                    reason: AttentionReason::NeedsInput,
+                    message: String::new(),
+                }),
+            )])
+            .unwrap();
+        })
+    }
+
+    #[test]
+    fn a_turn_ends_completed_when_the_agent_goes_idle_and_a_retry_reuses_it() {
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-idle", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnidle");
+            let idle = go_idle_after_input(&pb, &s.id);
+            let turn = turn_via(&pb, &s.id, "fix it", Some("t1"), None, |_, _| Ok(())).unwrap();
+            idle.join().unwrap();
+            assert!(!turn.reused);
+            assert_eq!(turn.record.status, Status::Completed);
+            assert_eq!(turn.record.detail["reason"], "awaiting_input");
+
+            // The same id and input is the recorded turn: nothing is delivered again.
+            let again = turn_via(&pb, &s.id, "fix it", Some("t1"), None, |_, _| {
+                panic!("a reused turn must not deliver")
+            })
+            .unwrap();
+            assert!(again.reused);
+            assert_eq!(again.record.status, Status::Completed);
+
+            // The same id with another input is a different request.
+            let conflict = turn_via(&pb, &s.id, "other", Some("t1"), None, |_, _| {
+                panic!("a conflicting turn must not deliver")
+            });
+            assert!(conflict.is_err());
+        });
+    }
+
+    #[test]
+    fn a_turn_not_delivered_fails_and_one_never_seen_to_end_is_interrupted() {
+        use crate::invocation::Status;
+        crate::test_util::with_isolated_home("session-turn-unfinished", || {
+            let pb = crate::pillbox::global();
+            let s = turn_fixture(&pb, "turnends");
+            let failed =
+                turn_via(&pb, &s.id, "x", None, None, |_, _| anyhow::bail!("no VM")).unwrap();
+            assert_eq!(failed.record.status, Status::Failed);
+            assert_eq!(failed.record.detail["reason"], "not_delivered");
+
+            let waited = turn_via(
+                &pb,
+                &s.id,
+                "y",
+                None,
+                Some(std::time::Duration::from_millis(200)),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(waited.record.status, Status::Interrupted);
+            assert_eq!(waited.record.detail["reason"], "end_not_observed");
         });
     }
 

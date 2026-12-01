@@ -18,7 +18,7 @@
 //!
 //! **Orchestration is in-process over the typed session calls.** The loop forks
 //! workers with `run::start` and drives, grades, pulls and reads them through the
-//! session API (`send`, `wait_idle`, `workspace_of`, `score`, `rehydrate_result`)
+//! session API (`turn`, `wait_idle`, `workspace_of`, `score`, `rehydrate_result`)
 //! and the §0 log reader (`events::log::read_log`) — the same calls the `pillbox run` / `session …` CLI renders, so
 //! a change to a CLI `--json` shape cannot break dispatch. The loop sits behind
 //! [`WorkerDriver`] so the selection / retry **policy** is unit-tested over a
@@ -453,13 +453,16 @@ trait WorkerDriver {
     /// True when this worker's first turn is consumed by the launch argv instead
     /// of the in-session prompt API / PTY send path.
     fn first_turn_driven_on_fork(&self, i: usize) -> bool;
-    /// Block until the worker's current turn goes idle (or terminates).
+    /// Block until the first turn a worker's launch consumed goes idle (or
+    /// terminates).
     fn wait_idle(&self, id: &str) -> Result<()>;
     /// Grade the worker's current workspace against `grader` → the parsed verdict.
     /// One seam for both the run-level reward and per-segment gates.
     fn grade(&self, id: &str, grader: &Grader) -> Result<Scored>;
-    /// Drive the worker's next turn with `prompt` (the distilled retry feedback).
-    fn send(&self, id: &str, prompt: &str) -> Result<()>;
+    /// Drive one turn of the worker with `prompt` (its first turn, or the
+    /// distilled retry feedback) and block until that turn ends: a server
+    /// agent's turn is an invocation of its session.
+    fn turn(&self, id: &str, prompt: &str) -> Result<()>;
     /// Pull the winner's result workspace to a durable dir → that path.
     fn pull_winner(&self, id: &str) -> Result<PathBuf>;
     /// The worker's edits so far, from its §0 log — what a `--critic` judges.
@@ -1305,10 +1308,11 @@ fn drive_ranked(
 /// Bring a freshly forked worker to idle after its first turn. One-shot CLI
 /// agents consumed the prompt at fork (just wait); server agents are driven.
 fn settle(driver: &dyn WorkerDriver, i: usize, id: &str, first_turn: &str) -> Result<()> {
-    if !driver.first_turn_driven_on_fork(i) {
-        driver.send(id, first_turn)?;
+    if driver.first_turn_driven_on_fork(i) {
+        driver.wait_idle(id)
+    } else {
+        driver.turn(id, first_turn)
     }
-    driver.wait_idle(id)
 }
 
 /// Grade an already-idle worker, with the same retry loop as [`drive_to_grade`]
@@ -1328,8 +1332,7 @@ fn grade_from_idle(
         if driver.first_turn_driven_on_fork(i) || rounds.done(&grade, retries) {
             return Ok((grade, rounds));
         }
-        driver.send(id, &retry_turn(&grade, retries))?;
-        driver.wait_idle(id)?;
+        driver.turn(id, &retry_turn(&grade, retries))?;
     }
 }
 
@@ -1481,8 +1484,7 @@ fn drive_to_grade_with(
 
     let mut turn = first_turn.to_string();
     loop {
-        driver.send(id, &turn)?;
-        driver.wait_idle(id)?;
+        driver.turn(id, &turn)?;
         let verdict = critic.and_then(|c| c.score(driver, id));
         let grade = driver.grade(id, grader)?;
         rounds.record(&grade);
@@ -1602,7 +1604,7 @@ fn drive_segments_inner(
 // ── the live driver (typed in-process session calls) ────────────────────────
 
 /// Drives workers through the typed session calls in-process: `run::start`
-/// forks, `stream::wait_idle` / `session::send` drive turns, grades and the
+/// forks, `session::turn` (and `stream::wait_idle` for a launch-consumed first turn) drive turns, grades and the
 /// winner pull go through [`SessionOps`], and critic edits are read from the
 /// worker's typed §0 events. Everything resolves against `resolved`, so the
 /// session a `fork` creates is the one a later `grade`/`pull` finds.
@@ -1744,7 +1746,8 @@ impl WorkerDriver for SessionDriver<'_> {
             id,
             Some(std::time::Duration::from_secs(turn_timeout_secs())),
             None,
-        )
+        )?;
+        Ok(())
     }
 
     fn grade(&self, id: &str, grader: &Grader) -> Result<Scored> {
@@ -1767,9 +1770,27 @@ impl WorkerDriver for SessionDriver<'_> {
         grade_worker(self.ops, self.resolved, id, &snap, cmd, rubric, &policy)
     }
 
-    fn send(&self, id: &str, prompt: &str) -> Result<()> {
-        crate::commands::session::send(self.resolved, id, prompt)?;
-        Ok(())
+    fn turn(&self, id: &str, prompt: &str) -> Result<()> {
+        // Bounded like `wait_idle`: a turn not seen to end errors this worker.
+        let turn = crate::commands::session::turn(
+            self.resolved,
+            id,
+            prompt,
+            None,
+            Some(std::time::Duration::from_secs(turn_timeout_secs())),
+        )?;
+        // A turn whose run failed is still graded; one never delivered or never seen to end is not.
+        match turn.record.status {
+            crate::invocation::Status::Completed => Ok(()),
+            crate::invocation::Status::Failed if turn.record.detail["reason"] == "run_failed" => {
+                Ok(())
+            }
+            status => bail!(
+                "turn `{}` of worker `{id}` ended {status:?}: {}",
+                turn.record.invocation_id,
+                turn.record.detail
+            ),
+        }
     }
 
     fn pull_winner(&self, id: &str) -> Result<PathBuf> {
@@ -2412,7 +2433,7 @@ mod tests {
             };
             Ok(scored(passed, score, criteria, ""))
         }
-        fn send(&self, id: &str, prompt: &str) -> Result<()> {
+        fn turn(&self, id: &str, prompt: &str) -> Result<()> {
             *self.sends.borrow_mut() += 1;
             self.sent.borrow_mut().push(prompt.to_string());
             if self.record_usage {

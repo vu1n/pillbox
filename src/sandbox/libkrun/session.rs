@@ -44,7 +44,7 @@ impl SandboxBackend for LibkrunBackend {
         resolved: &Pillbox,
         repository: &std::path::Path,
         request: &crate::execution::ExecuteRequest,
-        owner: &mut crate::execution::store::OwnedInvocation,
+        owner: &mut crate::invocation::OwnedInvocation,
     ) -> Result<crate::execution::Completion> {
         crate::execution::microvm::local::execute(resolved, repository, request, owner)
     }

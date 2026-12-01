@@ -45,7 +45,7 @@ listed as shipped features.
 ## Keep the map useful
 
 ```sh
-python3 scripts/featuremap.py features src/execution/store.rs
+python3 scripts/featuremap.py features src/invocation.rs
 python3 scripts/featuremap.py features --base origin/main
 python3 scripts/featuremap.py check
 python3 -m unittest discover -s scripts -p 'test_featuremap.py' -v

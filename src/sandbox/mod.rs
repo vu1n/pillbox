@@ -169,7 +169,7 @@ pub(crate) trait SandboxBackend {
         _resolved: &Pillbox,
         _repository: &std::path::Path,
         _request: &crate::execution::ExecuteRequest,
-        _owner: &mut crate::execution::store::OwnedInvocation,
+        _owner: &mut crate::invocation::OwnedInvocation,
     ) -> Result<crate::execution::Completion> {
         Err(self.capabilities().unsupported("execution execute"))
     }

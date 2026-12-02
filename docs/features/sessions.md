@@ -33,6 +33,8 @@ tests:
   - "src/events/opencode.rs:an_oversized_sse_line_or_frame_is_skipped_and_later_frames_drain"
   - "src/events/transcripts/tailer.rs:a_swapped_parent_directory_stops_the_best_effort_tail"
   - "src/events/transcripts/tailer.rs:an_operator_named_symlink_is_followed"
+  - "src/session.rs:a_legacy_session_record_of_each_kind_loads_with_its_substrate_and_output_keys"
+  - "src/sandbox/substrate.rs:a_substrate_of_an_unknown_kind_is_kept_verbatim"
 ---
 
 # Session control, events and attachment
@@ -66,3 +68,4 @@ Users can inspect and drive sessions, replay attributed events, read artifacts/c
 - `src/contract.rs` is the only hand-written §0 contract. `cloudflare-spike/contract.schema.json` and `cloudflare-spike/src/contract.ts` are generated from it; a contract change regenerates both (`cloudflare-spike/contract-sync.md`), or `contract_schema_is_current` (needs `--features contract-schema`) and `npm run check:contract` fail.
 - Every file a guest writes (opencode/codex event captures, structured-stdout captures, transcripts) is opened through `events::capture::open_guest_file` (no symlink follow, no FIFO block, regular files only) and read with `read_line_capped`; a line or SSE frame past `MAX_CAPTURE_LINE_BYTES` (the 8 MiB §0 record cap) is skipped with a warning, not buffered. dispatch/eval drain these in-process, so an unbounded read there would take down the orchestrator.
 - `O_NOFOLLOW` guards only a path's last component, and the transcript `Tailer` re-opens its path on every pump, so a guest-discovered transcript is a `TranscriptSource::Guest` bound to the `(device, inode)` discovery saw: a pump that opens another file (a parent directory swapped for a symlink) stops the best-effort tail with a warning and fails the durable one. `session transcript FILE --follow` names an operator path, so it passes `TranscriptSource::Operator` and opens FILE as named, symlinks included.
+- A session record stores what runs it once, as a typed `Substrate` in its `[substrate]` table (`src/sandbox/substrate.rs`); the `backend`, `placement` and `sandbox_id` output keys are derived from it, and nothing else stores or matches a backend name. A pre-substrate record migrates on read (`migrate_legacy`). A docker record, one whose handle doesn't decode, or one of a substrate kind this pillbox doesn't know loads as `Substrate::Retired`: listed and removable, never driven, and an unknown `[substrate]` table is written back verbatim.

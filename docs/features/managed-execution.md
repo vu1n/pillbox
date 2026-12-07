@@ -14,6 +14,7 @@ entry:
 tests:
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_rejects_same_session_without_cross_session_contention"
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_releases_while_an_inherited_descriptor_stays_open"
+  - "src/sandbox/managed.rs:mcp_is_refused_before_managed_state_or_external_access"
   - "cloudflare-spike/execution_service.test.ts:exact retry does not resample"
   - "cloudflare-spike/execution_service.test.ts:authorization failures precede every persistence access"
   - "cloudflare-spike/managed_public_route.test.mjs"
@@ -49,4 +50,6 @@ From `cloudflare-spike/`, run `npm ci`, `npm test`, `npx tsc --noEmit` and `npm 
 - Managed execution is currently OpenCode-only and public execution is deny-all (`tool_policy` other than `deny_all` is 400 `unsupported_policy`); unsupported agents must fail before charged work.
 - No custom Pillbox Durable Object, remote event log or collaboration/replay broker is implemented. Collaboration belongs to the calling controller.
 - The optional DigitalOcean adapter does not imply automatic cross-provider retry. Exact identity and no-resampling still apply.
+- Managed execution has no MCP wiring: `--mcp` and `--mcp-token` are a usage error, raised before any session, snapshot or credential state is written.
+- A finished managed run records its result snapshot on its terminal `SessionCompleted` event, not in the session record (which is written once); `session pull <id>` rehydrates from there.
 - No burn-in harness exists; a preview deployment needs a new Pillbox-recorded burn-in, and passing local tests does not authorize deployment.

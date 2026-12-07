@@ -380,8 +380,15 @@ mod tests {
         );
     }
 
+    const RELAY_RELEASE_CHILD: &str = "PILLBOX_TEST_RELAY_RELEASE_CHILD";
+
+    /// The release check itself; it runs only in the child process
+    /// `dropping_the_callback_relay_releases_the_oauth_port` starts.
     #[test]
-    fn dropping_the_callback_relay_releases_the_oauth_port() {
+    fn callback_relay_release_child() {
+        if std::env::var_os(RELAY_RELEASE_CHILD).is_none() {
+            return;
+        }
         let port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -394,6 +401,34 @@ mod tests {
         );
         drop(relay);
         TcpListener::bind(("127.0.0.1", port)).expect("an early return frees the port");
+        println!("relay-port-released");
+    }
+
+    #[test]
+    fn dropping_the_callback_relay_releases_the_oauth_port() {
+        // A port is released only when every copy of its socket closes, and any fork in
+        // this process (a parallel test's raw fork, or a `pre_exec` spawn before its exec)
+        // copies the relay's listener. So the release is checked in a process of its own,
+        // where no other test runs.
+        let child_test = format!(
+            "{}::callback_relay_release_child",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &child_test, "--nocapture", "--test-threads=1"])
+            .env(RELAY_RELEASE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "relay release child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("relay-port-released"),
+            "the release check did not run in the child: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[test]

@@ -130,8 +130,9 @@ pub(crate) struct Caps {
     pub(crate) server_mode: bool,
     /// `sandbox spawn`/`exec`/`agent` — a long-lived exec target.
     pub(crate) long_lived_exec: bool,
-    /// `score --in-sandbox` + `--grader-egress` (a one-shot grader VM).
-    pub(crate) in_sandbox_grading: bool,
+    /// `run_once`: a fresh sandbox per call over a mounted host directory,
+    /// offline or fenced to an allowlist (backs `score --in-sandbox`).
+    pub(crate) one_shot_exec: bool,
     /// DNS-level egress allow/deny (not just proxy-level).
     pub(crate) real_egress_fence: bool,
     /// `--detach` + `--vault` together (the vault outlives the CLI).
@@ -238,26 +239,50 @@ pub(crate) trait SandboxBackend {
         Err(self.capabilities().unsupported("auth login"))
     }
 
-    /// Run grader `cmd` over `workspace` in a one-shot sandbox (`session score
-    /// --in-sandbox`), returning its exit code and raw output. Only a backend
-    /// declaring `in_sandbox_grading` overrides this.
-    fn score_in_sandbox(
-        &self,
-        _resolved: &Pillbox,
-        _workspace: &std::path::Path,
-        _cmd: &str,
-        _egress_allow: &[String],
-        _drop_privileges: bool,
-    ) -> Result<(i32, String)> {
-        Err(self
-            .capabilities()
-            .unsupported("session score --in-sandbox"))
+    /// Run `exec` once in a fresh sandbox that exists only for this call (backs
+    /// `session score --in-sandbox`). Only a backend declaring `one_shot_exec`
+    /// overrides this.
+    fn run_once(&self, _resolved: &Pillbox, _exec: &OneShotExec<'_>) -> Result<OneShotOutcome> {
+        Err(self.capabilities().unsupported("one-shot exec"))
     }
 
     /// The host checks `pillbox doctor` adds when this substrate is selected.
     fn host_checks(&self) -> Vec<crate::doctor::Check> {
         Vec::new()
     }
+}
+
+/// A command run once over a host directory, in a fresh sandbox the call creates
+/// and destroys. The substrate mounts `workspace` at `guest_dir`, makes it the
+/// cwd, runs `prelude` and then `command` in one guest shell, and returns
+/// `command`'s exit code with the console output (stdout and stderr merged).
+/// What the command is for, and who it runs as, is the caller's business.
+pub(crate) struct OneShotExec<'a> {
+    /// Host directory the command sees, mounted read-write.
+    pub(crate) workspace: &'a std::path::Path,
+    /// Absolute guest path `workspace` is mounted at; also the cwd.
+    pub(crate) guest_dir: &'a str,
+    /// Guest shell `&&` chain run as root before `command`. No `;`: `command`
+    /// runs only when every step of it (and the mount before it) succeeded.
+    pub(crate) prelude: String,
+    /// Guest shell command whose exit status is the result.
+    pub(crate) command: String,
+    /// Hosts the sandbox may reach. Empty means no network at all.
+    pub(crate) egress_allow: &'a [String],
+    /// Wall-clock limit for the whole sandbox; past it the sandbox is stopped.
+    pub(crate) timeout: std::time::Duration,
+}
+
+/// How a [`OneShotExec`] ended.
+#[derive(Debug)]
+pub(crate) enum OneShotOutcome {
+    /// The sandbox exited: `command`'s exit code (or the failing setup step's,
+    /// when `command` never ran) and the console output.
+    Exited { code: i32, output: String },
+    /// The sandbox ran past `timeout` and was stopped.
+    TimedOut,
+    /// The console printed more than `cap_bytes`; the output was discarded.
+    OutputOverflow { cap_bytes: usize },
 }
 
 /// What `sandbox spawn` asks a backend for: an optional agent harness to
@@ -623,6 +648,61 @@ pub(crate) fn drive_server_prompt(
 mod tests {
     use super::*;
 
+    /// The microVM substrate sits below the commands: it runs what it is given
+    /// and reads session state through `crate::session`, never a command module.
+    #[test]
+    fn the_microvm_substrate_imports_no_command() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sandbox/libkrun");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(!files.is_empty(), "no sources under {}", root.display());
+        for file in files {
+            let code: String = std::fs::read_to_string(&file)
+                .unwrap()
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code.contains("crate::commands"),
+                "{} reaches up into a command",
+                file.display()
+            );
+            // `use crate::{…, commands::…}` — a grouped import names it too.
+            for (at, _) in code.match_indices("crate::{") {
+                let mut depth = 0;
+                let group = code[at..]
+                    .char_indices()
+                    .find_map(|(i, c)| {
+                        depth += match c {
+                            '{' => 1,
+                            '}' => -1,
+                            _ => 0,
+                        };
+                        (c == '}' && depth == 0).then(|| &code[at..at + i])
+                    })
+                    .unwrap_or_default();
+                assert!(
+                    !group
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == "commands"),
+                    "{} imports a command: {group}",
+                    file.display()
+                );
+            }
+        }
+    }
+
     #[test]
     fn only_a_live_or_cleanly_finished_run_is_a_live_session() {
         let s = Session::test_fixture();
@@ -858,8 +938,8 @@ mod tests {
         let s = Session::test_fixture();
         let live = live_session(&s).expect("libkrun session resolves to a LiveSession");
         assert!(
-            live.caps().in_sandbox_grading,
-            "libkrun LiveSession must report in_sandbox_grading == true"
+            live.caps().one_shot_exec,
+            "libkrun LiveSession must report one_shot_exec == true"
         );
     }
 }

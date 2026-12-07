@@ -105,7 +105,7 @@ impl SandboxBackend for ManagedBackend {
             server_mode: true,
             // No host exec target / KVM isolation — those are the local backends.
             long_lived_exec: false,
-            in_sandbox_grading: false,
+            one_shot_exec: false,
             real_egress_fence: false,
             detached_vault: false,
             // The response is appended directly to the local log.
@@ -448,7 +448,7 @@ impl LiveSession for ManagedLiveSession {
         // The workspace lives in the CF container, not on this host — there's no
         // host path to hand back. (And workspace placement itself is the stubbed
         // open decision; see `ManagedBackend::run`.) Matches
-        // `caps().in_sandbox_grading == false`.
+        // `caps().one_shot_exec == false`.
         Err(self.caps().unsupported("workspace_path"))
     }
 
@@ -1699,7 +1699,7 @@ mod tests {
         assert!(!caps.pty_drive, "no host PTY behind the DO");
         assert!(!caps.live_pty_tail);
         assert!(!caps.long_lived_exec);
-        assert!(!caps.in_sandbox_grading);
+        assert!(!caps.one_shot_exec);
         assert!(!caps.post_hoc_ingest, "the durable log lives on the DO");
     }
 

@@ -21,10 +21,6 @@ use crate::{events, sandbox, session};
 pub(crate) mod grader;
 pub(crate) mod stream;
 
-/// Pid file a detached §0 producer ([`serve_detached_tailer`]) writes in the session
-/// dir, so teardown can SIGTERM it and live readers can tell a producer is keeping
-/// the log fresh (and skip their own drain — the single-producer invariant).
-pub(crate) const TAILER_PID_FILE: &str = ".tailer.pid";
 pub(crate) const TAILER_CURSOR_FILE: &str = ".tailer-cursor.json";
 const TAILER_LOCK_FILE: &str = ".tailer.lock";
 
@@ -92,7 +88,7 @@ pub(crate) fn serve_detached_tailer(
     // Claim sole-producer: our pid lets teardown stop us and signals readers a
     // producer is live (so they don't double-drain into the log).
     let _ = std::fs::write(
-        session_dir.join(TAILER_PID_FILE),
+        session_dir.join(session::TAILER_PID_FILE),
         std::process::id().to_string(),
     );
     let mut log = events::log::SessionLog::open_at(session_dir.clone())?;
@@ -132,29 +128,6 @@ fn wait_for_discover_tailer(tailer: events::transcripts::TailerHandle) -> Result
     tailer
         .wait()
         .context("detached transcript discovery producer terminated")
-}
-
-/// The pid of a session's detached §0 producer, if its pid file is present, parseable, and positive.
-/// THE one reader of the `.tailer.pid` contract — `detached_tailer_alive` (signal-0 probe) and
-/// `kill_session` (SIGTERM on teardown) both go through it, so the format lives in one place.
-// The detached §0 producer is a libkrun-server affordance, so the consumers
-// (`LibkrunLiveSession::{event_source,ingest}` + `kill_session`) are all under
-// the `libkrun` feature; dead on a build without it.
-pub(crate) fn tailer_pid(session_dir: &std::path::Path) -> Option<i32> {
-    let pid = std::fs::read_to_string(session_dir.join(TAILER_PID_FILE))
-        .ok()?
-        .trim()
-        .parse::<i32>()
-        .ok()?;
-    (pid > 0).then_some(pid)
-}
-
-/// Is a detached §0 producer currently alive for this session? Pid file + a signal-0 liveness probe.
-/// Readers (`subscribe`/`ingest`) use it to DEFER their own drain — only one writer may append to the
-/// log or events double.
-pub(crate) fn detached_tailer_alive(resolved: &Pillbox, s: &session::Session) -> bool {
-    tailer_pid(&session::session_dir_path(resolved, &s.id))
-        .is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
 }
 
 pub(crate) fn dispatch(resolved: &Pillbox, action: SessionAction) -> Result<()> {
@@ -1427,6 +1400,55 @@ fn artifact_ref_json(
     v
 }
 
+/// Run `exec_cmd` over `dir` in a one-shot grader microVM: the same runner
+/// rootfs and toolchain the agent had, offline unless `egress` names hosts, no
+/// credentials. Returns the exit code and raw console output; the start marker
+/// is still in it (see [`grader::grader_output_after_start`]).
+fn run_sandbox_grader(
+    resolved: &Pillbox,
+    dir: &std::path::Path,
+    exec_cmd: &str,
+    egress: &[String],
+    drop_privileges: bool,
+) -> Result<(i32, String)> {
+    let (prelude, command) = grader::sandbox_launch(exec_cmd, drop_privileges);
+    let exec = sandbox::OneShotExec {
+        workspace: dir,
+        // The cwd graders have always run in.
+        guest_dir: "/grade",
+        prelude,
+        command,
+        egress_allow: egress,
+        timeout: grade_timeout(),
+    };
+    match sandbox::SubstrateKind::Libkrun
+        .backend()?
+        .run_once(resolved, &exec)?
+    {
+        sandbox::OneShotOutcome::Exited { code, output } => Ok((code, output)),
+        sandbox::OneShotOutcome::TimedOut => anyhow::bail!(
+            "the grader ran past its {}s deadline and was stopped (set PILLBOX_GRADE_TIMEOUT to change it)",
+            exec.timeout.as_secs()
+        ),
+        sandbox::OneShotOutcome::OutputOverflow { cap_bytes } => anyhow::bail!(
+            "the grader printed more than {} MiB and was not scored",
+            cap_bytes >> 20
+        ),
+    }
+}
+
+/// How long one grader VM may run. Worker code runs inside the grade (tests,
+/// build scripts), so a hang must cost the worker its grade, not stall the whole
+/// dispatch. Override with `PILLBOX_GRADE_TIMEOUT` (seconds).
+fn grade_timeout() -> std::time::Duration {
+    const DEFAULT_GRADE_TIMEOUT_SECS: u64 = 1800;
+    let secs = std::env::var("PILLBOX_GRADE_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_GRADE_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 /// Externally grade a session's result and record it as a verifiable `scored`
 /// §0 event — the reward channel the optimization loops gate on. Runs the grader
 /// (via `sh -c`) with cwd = the graded workspace: `workspace` if given, else a
@@ -1600,15 +1622,13 @@ pub(crate) fn score(resolved: &Pillbox, id: &str, request: &ScoreRequest) -> Res
     // rubric's frame markers are interspersed, so capping here (tail-only) could
     // drop early criteria. `--in-sandbox` runs it in a one-shot microVM.
     let (code, raw) = if in_sandbox {
-        let (code, raw) = sandbox::SubstrateKind::Libkrun
-            .backend()?
-            .score_in_sandbox(
-                resolved,
-                &grade_dir,
-                &exec_cmd,
-                grader_egress,
-                drop_privileges,
-            )?;
+        let (code, raw) = run_sandbox_grader(
+            resolved,
+            &grade_dir,
+            &exec_cmd,
+            grader_egress,
+            drop_privileges,
+        )?;
         (code, grader::grader_output_after_start(code, &raw)?)
     } else {
         run_host_grader(&grade_dir, &exec_cmd)?
@@ -1945,7 +1965,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let pid = child.id() as i32;
-            std::fs::write(session_dir.join(TAILER_PID_FILE), pid.to_string()).unwrap();
+            std::fs::write(session_dir.join(session::TAILER_PID_FILE), pid.to_string()).unwrap();
 
             let output = child.wait_with_output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1959,8 +1979,8 @@ mod tests {
             // The stale pid stamp remains, but the exited subprocess must not be
             // treated as the sole producer. The normal live-reader path is now
             // eligible to start its replacement tailer.
-            assert_eq!(tailer_pid(&session_dir), Some(pid));
-            assert!(!detached_tailer_alive(&resolved, &session));
+            assert_eq!(session::tailer_pid(&session_dir), Some(pid));
+            assert!(!session::detached_tailer_alive(&resolved, &session));
         });
     }
 

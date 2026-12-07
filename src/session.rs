@@ -586,6 +586,30 @@ pub(crate) fn attached_pid(pb: &Pillbox, id: &str) -> Option<i64> {
     fs::read_to_string(&path).ok()?.trim().parse().ok()
 }
 
+/// Pid file a session's detached §0 producer (`pillbox __session-tailer`) writes in
+/// the session dir, so teardown can SIGTERM it and live readers can tell a producer
+/// is keeping the log fresh (and skip their own drain: the single-producer invariant).
+pub(crate) const TAILER_PID_FILE: &str = ".tailer.pid";
+
+/// The pid of a session's detached §0 producer, if its pid file is present, parseable, and positive.
+/// THE one reader of the `.tailer.pid` contract — `detached_tailer_alive` (signal-0 probe) and
+/// a substrate's teardown (SIGTERM) both go through it, so the format lives in one place.
+pub(crate) fn tailer_pid(session_dir: &Path) -> Option<i32> {
+    let pid = fs::read_to_string(session_dir.join(TAILER_PID_FILE))
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Is a detached §0 producer currently alive for this session? Pid file + a signal-0 liveness probe.
+/// Readers (`subscribe`/`ingest`) use it to DEFER their own drain — only one writer may append to the
+/// log or events double.
+pub(crate) fn detached_tailer_alive(pb: &Pillbox, s: &Session) -> bool {
+    tailer_pid(&session_dir_path(pb, &s.id)).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+}
+
 /// Parse a `--ttl` duration like `30m`, `24h`, `7d`. Returns the
 /// number of seconds. Rejects empty / negative / >365d / malformed
 /// inputs. Hand-rolled because pillbox doesn't depend on

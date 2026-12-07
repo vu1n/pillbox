@@ -55,11 +55,17 @@ and `SubstrateKind::backend()` is the **only** place a kind becomes a
 One backend = one impl of two traits in `src/sandbox/mod.rs`:
 `SandboxBackend` (`run` + `capabilities` + `kind` + `live` + `target`, plus
 substrate-only operations with unsupported defaults: `spawn_sandbox`, `login`,
-`score_in_sandbox`, `verify_project`, `execute_repository`, `host_checks`) and
+`run_once`, `verify_project`, `execute_repository`, `host_checks`) and
 `LiveSession` (`send`/`attach`/`spawn_log_tailer`/`http`/`workspace_path`/
 `ingest`/`kill`, capability-gated via `Caps`). `live_session()` and
 `sandbox_target()` match only on `substrate.kind()` and go through
 `SubstrateKind::backend()`; nothing matches a backend-name string.
+The substrate sits below the commands and never imports `crate::commands`
+(`sandbox::tests::the_microvm_substrate_imports_no_command`): detached-tailer
+liveness is session state (`session::tailer_pid`/`detached_tailer_alive`), and
+`session score --in-sandbox` hands the microVM a `OneShotExec` (mount point,
+prelude, command, egress, timeout) built by `commands::session::grader::sandbox_launch`,
+so `run_once` runs a command it is given and knows nothing about grading.
 The build boundary is one feature: only `mod libkrun`, the libkrun arm of
 `SubstrateKind::backend`, code that names `crate::sandbox::libkrun` (the
 `execution::microvm` drivers, the hidden `text` command, the VMM re-exec

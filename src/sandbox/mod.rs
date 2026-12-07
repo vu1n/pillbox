@@ -262,8 +262,9 @@ pub(crate) struct OneShotExec<'a> {
     pub(crate) workspace: &'a std::path::Path,
     /// Absolute guest path `workspace` is mounted at; also the cwd.
     pub(crate) guest_dir: &'a str,
-    /// Guest shell `&&` chain run as root before `command`. No `;`: `command`
-    /// runs only when every step of it (and the mount before it) succeeded.
+    /// Guest shell run as root before `command`, after the mount. `command`
+    /// runs only when the mount succeeded and the prelude exited 0, so a
+    /// prelude that must gate on each of its steps is an `&&` chain.
     pub(crate) prelude: String,
     /// Guest shell command whose exit status is the result.
     pub(crate) command: String,

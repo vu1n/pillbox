@@ -198,8 +198,8 @@ const RUNUSER: &str = "/usr/sbin/runuser";
 /// grader env (`HOME`, no bytecode, the Python bootstrap, and git's
 /// `safe.directory`, since `nobody` doesn't own the mounted tree and git would
 /// otherwise refuse it as dubious ownership; every repo in the VM is the
-/// worker's anyway). An `&&` chain with
-/// no `;`, so the caller's `mount && cd &&` prefix still gates the marker.
+/// worker's anyway). An `&&` chain with no `;`, so a failed step stops the
+/// marker and the grader.
 fn dropped_grader_setup() -> String {
     format!(
         "export HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 PYTHONPATH={PY_BOOTSTRAP_DIR} \

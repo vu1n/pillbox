@@ -25,7 +25,7 @@ use crate::attach::pump;
 use crate::errors::PillboxError;
 use crate::pillbox::Pillbox;
 use crate::sandbox::substrate::LibkrunHandle;
-use crate::sandbox::{Caps, SandboxBackend, Started};
+use crate::sandbox::{Caps, OneShotOutcome, SandboxBackend, Started};
 use crate::startup::StartupTimer;
 use crate::workspace::{SnapshotHandle, WorkspaceBackend};
 
@@ -62,7 +62,7 @@ impl SandboxBackend for LibkrunBackend {
             live_pty_tail: true,
             server_mode: true,
             long_lived_exec: true,
-            in_sandbox_grading: true,
+            one_shot_exec: true,
             real_egress_fence: true,
             detached_vault: true,
             post_hoc_ingest: true,
@@ -100,15 +100,12 @@ impl SandboxBackend for LibkrunBackend {
         super::login::login(spec, resolved, home)
     }
 
-    fn score_in_sandbox(
+    fn run_once(
         &self,
         resolved: &Pillbox,
-        workspace: &Path,
-        cmd: &str,
-        egress_allow: &[String],
-        drop_privileges: bool,
-    ) -> Result<(i32, String)> {
-        score_in_sandbox(resolved, workspace, cmd, egress_allow, drop_privileges)
+        exec: &crate::sandbox::OneShotExec<'_>,
+    ) -> Result<OneShotOutcome> {
+        run_once(resolved, exec)
     }
 
     fn host_checks(&self) -> Vec<crate::doctor::Check> {
@@ -2344,7 +2341,7 @@ fn spawn_session_tailer(
 
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        if crate::commands::session::detached_tailer_alive(resolved, session) {
+        if crate::session::detached_tailer_alive(resolved, session) {
             return Ok(()); // `child` drops into a waiter thread
         }
         if let Some(status) = child
@@ -2369,123 +2366,53 @@ pub(crate) fn workspace_path(session: &crate::session::Session) -> Result<PathBu
     Ok(PathBuf::from(LibkrunHandle::decode(session)?.workspace))
 }
 
-/// Run a grader command in a one-shot microVM (the same runner rootfs/toolchain
-/// the agent had) against `workspace` (the agent's edited tree, mounted), and
-/// return `(exit_code, combined_output)`. Backs `session score --in-sandbox`:
-/// real repos' tests need the image's toolchain, which host-side grading lacks.
+/// Run `exec` in a one-shot microVM: the same runner rootfs/toolchain an agent
+/// has, with `exec.workspace` mounted. Backs [`Substrate::run_once`]: it runs
+/// the commands it is given and knows nothing of what they are for.
 ///
-/// By default the grader-VM is deliberately bare — NO vsock, NO egress (offline),
-/// NO creds: the grade must be reproducible and secret-free, and a fresh env (vs
-/// the agent's still-running VM with its ad-hoc `pip install`s) keeps the verdict
-/// honest. The grader is responsible for its own setup; deps it can't fetch
-/// (no network) must be vendored or in the image.
+/// By default the VM is deliberately bare — NO vsock, NO egress (offline), NO
+/// creds: the result must be reproducible and secret-free, and a fresh env (vs
+/// an agent's still-running VM with its ad-hoc `pip install`s) keeps it honest.
+/// Deps the command can't fetch (no network) must be vendored or in the image.
 ///
-/// `egress_allow` (from `--grader-egress`) opts a *single grade* into network
-/// for the listed hosts only — so a real repo's tests can `pip install` /
-/// `npm install` deps. It reuses the run path's egress exactly: DNS-fence
-/// (only these hosts resolve) → MITM terminate-and-forward with an **empty
-/// swap** (no credential substitution — the grader holds no creds), and the
-/// guest trusts the MITM leaf via the CA preamble. This trades the offline
-/// reproducibility guarantee for reachability; the caller notes it in feedback.
+/// `exec.egress_allow` opts one run into network for the listed hosts only — so
+/// a real repo's tests can `pip install` / `npm install` deps. It reuses the run
+/// path's egress exactly: DNS-fence (only these hosts resolve) → MITM
+/// terminate-and-forward with an **empty swap** (no credential substitution —
+/// the VM holds no creds), and the guest trusts the MITM leaf via the CA
+/// preamble. This trades offline reproducibility for reachability.
 ///
 /// `krun_start_enter` exits the child with the guest's code, so the child's exit
-/// IS the grader's exit, and the guest console (merged via `2>&1`) is the
+/// IS the command's exit, and the guest console (merged via `2>&1`) is the
 /// child's stdout.
-/// The guest commands that run after `/grade` is mounted and is the cwd.
-/// `drop_privileges` runs the grader as `nobody`: the grade tree has already
-/// been mode-locked on the host, and root could `chmod` that lock off.
-/// The start marker is printed only once this setup succeeded.
-pub(super) fn grade_exec(cmd: &str, drop_privileges: bool) -> String {
-    let started = crate::commands::session::grader::GRADER_STARTED_PRINTF;
-    if drop_privileges {
-        // `&&` all the way: the caller prefixes `mount && cd &&` this string, and
-        // a `;` would let the marker (and the grader) run when the mount failed.
-        format!(
-            "{} && [ -x {runuser} ] && {started} && {runuser} -u nobody --preserve-environment -- sh -c {}",
-            crate::commands::session::grader::dropped_grader_setup(),
-            super::shell_quote(cmd),
-            runuser = crate::commands::session::grader::RUNUSER,
-        )
-    } else {
-        format!("{started} && {{ {cmd} ; }}")
-    }
-}
-
-fn score_in_sandbox(
-    resolved: &Pillbox,
-    workspace: &Path,
-    cmd: &str,
-    egress_allow: &[String],
-    drop_privileges: bool,
-) -> Result<(i32, String)> {
+fn run_once(resolved: &Pillbox, exec: &crate::sandbox::OneShotExec<'_>) -> Result<OneShotOutcome> {
     use std::io::Read as _;
-    // Same disk-pressure guard as the run path: the grader VM materializes the
-    // rootfs and mounts the workspace clone — refuse below the floor, not mid-boot.
+    // Same disk-pressure guard as the run path: the VM materializes the rootfs
+    // and mounts the workspace — refuse below the floor, not mid-boot.
     disk_preflight()?;
     let mut rootfs = materialize_rootfs(resolved)?;
+    let script = one_shot_script(exec, None);
 
-    // Egress is opt-in: an empty allowlist keeps the bare/offline grader. When
-    // hosts are declared, prepend the NIC-up + CA-trust preamble (so the guest's
-    // TLS clients accept the MITM leaf) and route through the same fence as a run.
-    // `_grade_ca` (bound here, not inside the egress branch) must outlive
-    // `child.wait()` below — the VMM reads the per-run CA while the grader runs.
-    let (egress, env_extra, script, _grade_ca) = if egress_allow.is_empty() {
-        // Mount the workspace, cd in, run the grader with stderr merged to the
-        // console. `&&` so a failed mount/cd surfaces; the grader's exit is last.
-        // The start marker is printed only once setup succeeded — the caller
-        // treats its absence as "the grade never ran". `2>&1` binds to the
-        // last command, which is the grader.
-        let script = format!(
-            "mkdir -p /grade && mount -t virtiofs grade /grade && cd /grade && {} 2>&1",
-            grade_exec(cmd, drop_privileges)
-        );
+    // Egress is opt-in: an empty allowlist keeps the bare/offline VM. When hosts
+    // are declared, the script carries the NIC-up + CA-trust preamble (so the
+    // guest's TLS clients accept the MITM leaf) and the run routes through the
+    // same fence as an agent run. `_ca` must outlive `child.wait()` below — the
+    // VMM reads the per-run CA while the command runs.
+    let (egress, env_extra, script, _ca) = if exec.egress_allow.is_empty() {
         (None, Vec::new(), script, None)
     } else {
         // Supervised one-shot (`child.wait()` below), so a per-run ephemeral CA
-        // is safe; the whole VaultCa is returned from this branch to outlive the grader.
+        // is safe; the whole VaultCa is returned from this branch to outlive it.
         let ca = provision_vault_ca(resolved, CaLifetime::Ephemeral)?;
-        let net = egress::guest_net_commands();
-        // `exec 2>&1` so setup output (a dep-fetch failure) lands in feedback too;
-        // `set -e` aborts loudly on a setup failure; `set +e` before the grader so
-        // its own exit code (not set -e) is the verdict, captured as the script's.
-        // Write the CA where the cert envs below point — no `update-ca-certificates`
-        // merge needed (it's not even on the grader's PATH), since the fence is
-        // all-MITM: every allowlisted host terminates at our CA-signed leaf, so
-        // trusting that one cert is sufficient (the same single-cert trust agents
-        // use via NODE_EXTRA_CA_CERTS). The PEM is shell-quoted straight in — it
-        // rides the boot script (see [`boot::boot_channel`]), so no base64 detour.
-        let run = if drop_privileges {
-            // `&&` through the marker so a missing `runuser` (set -e does not
-            // abort a failing command in the middle of an AND-list) never looks
-            // like the grader started.
-            format!(
-                "{setup} && [ -x {runuser} ] && {started}; set +e; {runuser} -u nobody --preserve-environment -- sh -c {quoted}",
-                setup = crate::commands::session::grader::dropped_grader_setup(),
-                runuser = crate::commands::session::grader::RUNUSER,
-                started = crate::commands::session::grader::GRADER_STARTED_PRINTF,
-                quoted = shell_quote(cmd),
-            )
-        } else {
-            format!(
-                "{started}; set +e; {cmd}",
-                started = crate::commands::session::grader::GRADER_STARTED_PRINTF,
-            )
-        };
-        let script = format!(
-            "exec 2>&1; set -e; {net}; \
-             printf '%s' {ca_q} > {GUEST_CA_PATH}; \
-             mkdir -p /grade; mount -t virtiofs grade /grade; cd /grade; \
-             {run}",
-            ca_q = shell_quote(&ca.cert_pem),
-        );
+        let script = one_shot_script(exec, Some(&ca.cert_pem));
         let egress = Some(EgressSpec::fence(
             // Only the invoker-declared hosts resolve — the tightest fence (no
-            // provider/standard-egress union; the grader reaches deps, nothing else).
-            egress_allow.to_vec(),
+            // provider/standard-egress union; the VM reaches deps, nothing else).
+            exec.egress_allow.to_vec(),
             super::egress_log_path(),
             Some(ca.dir.to_string_lossy().into_owned()),
-            Vec::new(), // grader: tightest fence, no local forward
-            None,       // grader holds no credentials — nothing to refresh
+            Vec::new(), // tightest fence, no local forward
+            None,       // the VM holds no credentials — nothing to refresh
         ));
         // Point every TLS client at the single MITM CA cert. pip/curl/openssl/
         // requests ignore the system store by default; Node reads NODE_EXTRA_CA_CERTS.
@@ -2501,15 +2428,15 @@ fn score_in_sandbox(
         (egress, env_extra, script, Some(ca))
     };
 
-    // The grader command is user content (`--cmd`, rubric lines) — route it
-    // through a boot-script share, off the printable-ASCII-only kernel cmdline
-    // (see [`boot::boot_channel`]). A dedicated share, NOT the grade workspace:
-    // a script in /grade would pollute the tree the verifier inspects. Held past
+    // The command is user content (`--cmd`, rubric lines) — route it through a
+    // boot-script share, off the printable-ASCII-only kernel cmdline (see
+    // [`boot::boot_channel`]). A dedicated share, NOT the workspace: a script
+    // there would pollute the tree the command inspects. Held past
     // `child.wait()` below — the guest reads it at boot.
     let boot_dir = tempfile::Builder::new()
-        .prefix("pillbox-grade-boot-")
+        .prefix("pillbox-one-shot-boot-")
         .tempdir()
-        .context("create grader boot dir")?;
+        .context("create one-shot boot dir")?;
     let (boot_share, boot_exec) = boot::boot_channel(
         boot_dir.path(),
         "boot",
@@ -2521,7 +2448,7 @@ fn score_in_sandbox(
     let vmspec = VmSpec {
         // No allowlist means no network at all: without this, omitting
         // virtio-net leaves libkrun's implicit TSI on, and worker code the
-        // grader runs could reach the Internet through the host.
+        // command runs could reach the Internet through the host.
         offline: egress.is_none(),
         ownership: None,
         rootfs: rootfs.to_string_lossy().into_owned(),
@@ -2529,8 +2456,8 @@ fn score_in_sandbox(
         ram_mib: 2048,
         shares: vec![
             Share {
-                tag: "grade".into(),
-                host_path: workspace.to_string_lossy().into_owned(),
+                tag: ONE_SHOT_SHARE_TAG.into(),
+                host_path: exec.workspace.to_string_lossy().into_owned(),
             },
             boot_share,
         ],
@@ -2540,27 +2467,27 @@ fn score_in_sandbox(
     };
     let spec_file = write_vm_spec(&vmspec)?;
     let mut cmd = vmm_command(spec_file.path(), VmmTether::Supervised)?;
-    // No secrets reach the grader — only a minimal guest env for the toolchain
+    // No secrets reach the VM — only a minimal guest env for the toolchain
     // (plus CA-bundle pointers when egress is on; all non-secret). The base env
-    // tracks the agent VM's PATH so a verifier resolves the same toolchain
-    // (see [`boot::grader_child_env`]).
+    // tracks the agent VM's PATH so a command resolves the same toolchain
+    // (see [`boot::one_shot_child_env`]).
     cmd.env_clear()
-        .envs(boot::grader_child_env())
+        .envs(boot::one_shot_child_env())
         .envs(env_extra.iter().copied())
         // Empty stdin: the VMM child reads swap pairs from stdin when egress is on
         // — null → EOF → empty swap (the MITM forwards untouched). No creds.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        // VMM diagnostics; the grade's output is the guest console (stdout).
+        // VMM diagnostics; the command's output is the guest console (stdout).
         .stderr(std::process::Stdio::null());
-    // No `setsid`: the grader is a supervised one-shot reaped via `child.wait`
+    // No `setsid`: the VM is a supervised one-shot reaped via `child.wait`
     // below, not via `killpg` — same rationale as the foreground run.
-    let mut child = cmd.spawn().context("spawn the grader VMM subprocess")?;
+    let mut child = cmd.spawn().context("spawn the one-shot VMM subprocess")?;
     rootfs.preserve();
-    // Drain the console to EOF but keep at most GRADE_OUTPUT_CAP bytes: worker
-    // code can print without end, and the guest's memory limit doesn't bound
-    // this host-side buffer. Rubric markers are interspersed, so it's a hard
-    // cap that errors the grade, not a tail that could drop criteria.
+    // Drain the console to EOF but keep at most ONE_SHOT_OUTPUT_CAP bytes: the
+    // command can print without end, and the guest's memory limit doesn't bound
+    // this host-side buffer. A hard cap that discards the output, not a tail:
+    // the caller may need its beginning (rubric markers are interspersed).
     let reader = child.stdout.take().map(|mut so| {
         std::thread::spawn(move || {
             let mut out = Vec::new();
@@ -2570,7 +2497,7 @@ fn score_in_sandbox(
                 if n == 0 {
                     break;
                 }
-                if out.len() + n > GRADE_OUTPUT_CAP {
+                if out.len() + n > ONE_SHOT_OUTPUT_CAP {
                     over = true;
                 } else {
                     out.extend_from_slice(&chunk[..n]);
@@ -2579,12 +2506,9 @@ fn score_in_sandbox(
             (String::from_utf8_lossy(&out).into_owned(), over)
         })
     });
-    // Worker code runs inside the grade (tests, build scripts), so a hang must
-    // cost this worker its grade, not stall the whole dispatch.
-    let limit = grade_timeout();
-    let deadline = std::time::Instant::now() + limit;
+    let deadline = std::time::Instant::now() + exec.timeout;
     let status = loop {
-        if let Some(status) = child.try_wait().context("await grader VMM")? {
+        if let Some(status) = child.try_wait().context("await one-shot VMM")? {
             break Some(status);
         }
         if std::time::Instant::now() >= deadline {
@@ -2594,39 +2518,67 @@ fn score_in_sandbox(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    let (out, over) = reader
+    let (output, over) = reader
         .map(|r| r.join().unwrap_or_default())
         .unwrap_or_default();
     confirm_vmm_stopped(&spec_file.path().to_string_lossy())?;
     rootfs.remove_stopped()?;
     if over {
-        bail!(
-            "the grader printed more than {} MiB and was not scored",
-            GRADE_OUTPUT_CAP >> 20
-        );
+        return Ok(OneShotOutcome::OutputOverflow {
+            cap_bytes: ONE_SHOT_OUTPUT_CAP,
+        });
     }
-    let Some(status) = status else {
-        bail!(
-            "the grader ran past its {}s deadline and was stopped (set PILLBOX_GRADE_TIMEOUT to change it)",
-            limit.as_secs()
-        );
+    Ok(match status {
+        Some(status) => OneShotOutcome::Exited {
+            code: status.code().unwrap_or(-1),
+            output,
+        },
+        None => OneShotOutcome::TimedOut,
+    })
+}
+
+/// virtiofs tag of the one-shot workspace share.
+const ONE_SHOT_SHARE_TAG: &str = "workspace";
+
+/// The guest boot script for a one-shot exec. Mount, cd, prelude and command are
+/// one `&&` chain, so the command runs only once every step before it succeeded
+/// (`set -e` would not stop a failure in the middle of an AND-list), and its exit
+/// is the script's. With egress, the NIC-up and CA-trust preamble run first under
+/// `set -e` with stderr merged, so a network-setup failure lands in the output
+/// too, and `set +e` lets the command's own exit (not `set -e`) be the script's.
+fn one_shot_script(exec: &crate::sandbox::OneShotExec<'_>, ca_pem: Option<&str>) -> String {
+    let dir = shell_quote(exec.guest_dir);
+    let mount =
+        format!("mkdir -p {dir} && mount -t virtiofs {ONE_SHOT_SHARE_TAG} {dir} && cd {dir}");
+    let prelude = if exec.prelude.is_empty() {
+        "true"
+    } else {
+        exec.prelude.as_str()
     };
-    Ok((status.code().unwrap_or(-1), out))
+    let command = &exec.command;
+    match ca_pem {
+        // Prelude and command are each a group closed on its own line, so the
+        // mount gates the whole prelude whatever it contains, and a command
+        // ending in a `#` comment, a `&` or a heredoc can't swallow the `}`.
+        // `2>&1` binds to the last command, the command group.
+        None => format!("{mount} && {{ {prelude}\n}} && {{ {command}\n}} 2>&1"),
+        // Write the CA where the cert envs point — no `update-ca-certificates`
+        // merge needed (it's not even on the guest's PATH), since the fence is
+        // all-MITM: every allowlisted host terminates at our CA-signed leaf, so
+        // trusting that one cert is sufficient. The PEM is shell-quoted straight
+        // in — it rides the boot script (see [`boot::boot_channel`]).
+        Some(pem) => format!(
+            "exec 2>&1; set -e; {net}; \
+             printf '%s' {ca_q} > {GUEST_CA_PATH}; \
+             {mount} && {{ {prelude}\n}} && {{ set +e; {command}\n}}",
+            net = egress::guest_net_commands(),
+            ca_q = shell_quote(pem),
+        ),
+    }
 }
 
-/// The most console output one grade keeps (see [`grade_exec`]'s reader).
-const GRADE_OUTPUT_CAP: usize = 64 << 20;
-
-/// How long one grader VM may run. Override with `PILLBOX_GRADE_TIMEOUT`
-/// (seconds).
-fn grade_timeout() -> std::time::Duration {
-    const DEFAULT_GRADE_TIMEOUT_SECS: u64 = 1800;
-    let secs = std::env::var("PILLBOX_GRADE_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_GRADE_TIMEOUT_SECS);
-    std::time::Duration::from_secs(secs)
-}
+/// The most console output one one-shot exec keeps.
+const ONE_SHOT_OUTPUT_CAP: usize = 64 << 20;
 
 /// Reattach to a detached libkrun session: dial the persistent attach socket
 /// libkrun bound for the guest's listening pty-host, and pump the terminal (with
@@ -2781,7 +2733,7 @@ pub(crate) fn kill_session(resolved: &Pillbox, session: &crate::session::Session
     // Stop the detached §0 producer (if any) BEFORE scrubbing the dir/log it writes to, so it
     // doesn't error mid-append or race the removal.
     let session_dir = crate::session::session_dir_path(resolved, &session.id);
-    if let Some(pid) = crate::commands::session::tailer_pid(&session_dir) {
+    if let Some(pid) = crate::session::tailer_pid(&session_dir) {
         unsafe { libc::kill(pid, libc::SIGTERM) };
     }
     teardown_handle(&LibkrunHandle::decode(session)?)?;
@@ -3263,7 +3215,7 @@ impl crate::sandbox::LiveSession for LibkrunLiveSession {
         //
         // A producer already draining the capture into the log keeps it current; a
         // second drainer would double-write every event (fresh seqs).
-        if crate::commands::session::detached_tailer_alive(resolved, &self.session) {
+        if crate::session::detached_tailer_alive(resolved, &self.session) {
             return Ok(None);
         }
         let tailer = if self.session.integration() == Integration::Server {
@@ -3321,7 +3273,7 @@ impl crate::sandbox::LiveSession for LibkrunLiveSession {
         }
         // If the detached §0 producer is still draining the capture live, the log is
         // already current — draining again would duplicate every event.
-        if crate::commands::session::detached_tailer_alive(resolved, &self.session) {
+        if crate::session::detached_tailer_alive(resolved, &self.session) {
             return Ok(0);
         }
         // A plain `File` (not the follow reader) — the drain returns at EOF rather
@@ -3492,21 +3444,54 @@ mod tests {
     }
 
     #[test]
-    fn dropped_grader_is_nobody_and_the_marker_follows_the_runuser_check() {
-        let script = grade_exec("sh tests/check.sh", true);
-        // Absolute: the grader PATH has no sbin, where Debian keeps runuser.
-        let check = script.find("[ -x /usr/sbin/runuser ]").unwrap();
-        let marker = script.find("PBSTART").unwrap();
-        let runuser = script.find("/usr/sbin/runuser -u nobody").unwrap();
-        assert!(check < marker && marker < runuser, "{script}");
-        assert!(
-            !script[..marker].contains(';'),
-            "a semicolon before the marker breaks the mount && chain: {script}"
+    fn one_shot_command_runs_only_after_the_mount_and_prelude_succeed() {
+        let workspace = Path::new("/tmp/ws");
+        let exec = crate::sandbox::OneShotExec {
+            workspace,
+            guest_dir: "/grade",
+            prelude: "setup && marker".into(),
+            command: "run tests; echo done".into(),
+            egress_allow: &[],
+            timeout: Duration::from_secs(1),
+        };
+        assert_eq!(
+            one_shot_script(&exec, None),
+            "mkdir -p '/grade' && mount -t virtiofs workspace '/grade' && cd '/grade' \
+             && { setup && marker\n} && { run tests; echo done\n} 2>&1"
         );
-        assert!(script.contains("PYTHONDONTWRITEBYTECODE=1"), "{script}");
-        assert!(script.contains("PYTHONSAFEPATH=1"), "{script}");
-        assert!(script.contains("sh -c 'sh tests/check.sh'"), "{script}");
-        assert!(!grade_exec("true", false).contains("runuser"));
+        let fenced = one_shot_script(&exec, Some("PEM"));
+        let chain = fenced.find("mkdir -p '/grade'").unwrap();
+        assert!(fenced[..chain].contains("printf '%s' 'PEM'"), "{fenced}");
+        assert!(
+            fenced[chain..].ends_with(
+                "&& cd '/grade' && { setup && marker\n} && { set +e; run tests; echo done\n}"
+            ),
+            "{fenced}"
+        );
+        assert!(!fenced[chain..].contains("; mount"), "{fenced}");
+        let bare = crate::sandbox::OneShotExec {
+            prelude: String::new(),
+            ..exec
+        };
+        assert!(one_shot_script(&bare, None).contains("&& { true\n} && {"));
+        // Any command a shell accepts on its own still parses inside the script.
+        for command in ["pytest # unit", "sleep 1 &", "cat <<EOF\nx\nEOF"] {
+            let exec = crate::sandbox::OneShotExec {
+                command: command.into(),
+                prelude: String::new(),
+                ..exec
+            };
+            for script in [
+                one_shot_script(&exec, None),
+                one_shot_script(&exec, Some("PEM")),
+            ] {
+                let parsed = std::process::Command::new("sh")
+                    .args(["-n", "-c", &script])
+                    .status()
+                    .unwrap();
+                assert!(parsed.success(), "{script}");
+            }
+        }
     }
 
     #[test]
@@ -3939,8 +3924,8 @@ mod tests {
             "libkrun tails the PTY transcript from the creds clone — live_pty_tail must be true"
         );
         assert!(
-            caps.in_sandbox_grading,
-            "libkrun is the microVM family — in_sandbox_grading must be true"
+            caps.one_shot_exec,
+            "libkrun is the microVM family — one_shot_exec must be true"
         );
     }
 

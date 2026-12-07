@@ -22,6 +22,7 @@ tests:
   - "src/commands/eval.rs:eval_never_grades_a_cell_tree_on_the_host"
   - "src/commands/eval.rs:a_cell_editing_a_protected_test_does_not_change_its_grade"
   - "src/commands/eval.rs:verify_grader_files_land_in_the_grade_tree_only"
+  - "src/commands/session/grader.rs:dropped_grader_is_nobody_and_the_marker_follows_the_runuser_check"
   - "scripts/smoke/dispatch.sh"
   - "scripts/smoke/dispatch-segments.sh"
 ---

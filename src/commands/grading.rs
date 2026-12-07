@@ -65,7 +65,7 @@ impl SessionOps for LiveSessions {
 pub(crate) fn grader_vm_available() -> bool {
     crate::sandbox::SubstrateKind::Libkrun
         .backend()
-        .is_ok_and(|backend| backend.capabilities().in_sandbox_grading)
+        .is_ok_and(|backend| backend.capabilities().one_shot_exec)
 }
 
 /// Restore `bookmark` into a fresh temp dir and scrub it like a worker's clone —

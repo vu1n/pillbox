@@ -413,7 +413,7 @@ pub(super) fn session_guard(
     let reason = match producer.as_mut() {
         Ok((_, tailer)) => {
             let session_dir = session::session_dir_path(resolved, &sid);
-            let producer_pid = super::tailer_pid(&session_dir);
+            let producer_pid = session::tailer_pid(&session_dir);
             guard_trip_reason(&source, from, max_repeats, max_tokens, || {
                 if let Some(tailer) = tailer.as_mut() {
                     return tailer.check_running();
@@ -444,7 +444,7 @@ pub(super) fn session_guard(
 fn check_detached_producer(session_dir: &std::path::Path, expected_pid: Option<i32>) -> Result<()> {
     let pid = expected_pid.ok_or_else(|| anyhow::anyhow!("no live event producer"))?;
     anyhow::ensure!(
-        super::tailer_pid(session_dir) == Some(pid) && unsafe { libc::kill(pid, 0) } == 0,
+        session::tailer_pid(session_dir) == Some(pid) && unsafe { libc::kill(pid, 0) } == 0,
         "detached event producer {pid} stopped or changed"
     );
     super::DetachedProducerLock::check_held(session_dir)
@@ -933,7 +933,7 @@ mod tests {
         assert!(ready, "detached producer child did not signal readiness");
 
         let pid = child.id() as i32;
-        let pid_file = dir.path().join(crate::commands::session::TAILER_PID_FILE);
+        let pid_file = dir.path().join(crate::session::TAILER_PID_FILE);
         std::fs::write(&pid_file, pid.to_string()).unwrap();
         super::check_detached_producer(dir.path(), Some(pid)).unwrap();
 

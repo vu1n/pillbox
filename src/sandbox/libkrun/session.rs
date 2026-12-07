@@ -2557,8 +2557,10 @@ fn one_shot_script(exec: &crate::sandbox::OneShotExec<'_>, ca_pem: Option<&str>)
     };
     let command = &exec.command;
     match ca_pem {
+        // The group closes on its own line: a command ending in a `#` comment,
+        // a `&` or a heredoc would swallow a `; }` on the same line.
         // `2>&1` binds to the last command, the command group.
-        None => format!("{mount} && {prelude} && {{ {command} ; }} 2>&1"),
+        None => format!("{mount} && {prelude} && {{ {command}\n}} 2>&1"),
         // Write the CA where the cert envs point — no `update-ca-certificates`
         // merge needed (it's not even on the guest's PATH), since the fence is
         // all-MITM: every allowlisted host terminates at our CA-signed leaf, so
@@ -2567,7 +2569,7 @@ fn one_shot_script(exec: &crate::sandbox::OneShotExec<'_>, ca_pem: Option<&str>)
         Some(pem) => format!(
             "exec 2>&1; set -e; {net}; \
              printf '%s' {ca_q} > {GUEST_CA_PATH}; \
-             {mount} && {prelude} && {{ set +e; {command} ; }}",
+             {mount} && {prelude} && {{ set +e; {command}\n}}",
             net = egress::guest_net_commands(),
             ca_q = shell_quote(pem),
         ),
@@ -3454,14 +3456,14 @@ mod tests {
         assert_eq!(
             one_shot_script(&exec, None),
             "mkdir -p '/grade' && mount -t virtiofs workspace '/grade' && cd '/grade' \
-             && setup && marker && { run tests; echo done ; } 2>&1"
+             && setup && marker && { run tests; echo done\n} 2>&1"
         );
         let fenced = one_shot_script(&exec, Some("PEM"));
         let chain = fenced.find("mkdir -p '/grade'").unwrap();
         assert!(fenced[..chain].contains("printf '%s' 'PEM'"), "{fenced}");
         assert!(
             fenced[chain..].ends_with(
-                "&& cd '/grade' && setup && marker && { set +e; run tests; echo done ; }"
+                "&& cd '/grade' && setup && marker && { set +e; run tests; echo done\n}"
             ),
             "{fenced}"
         );
@@ -3471,6 +3473,24 @@ mod tests {
             ..exec
         };
         assert!(one_shot_script(&bare, None).contains("&& true && {"));
+        // Any command a shell accepts on its own still parses inside the script.
+        for command in ["pytest # unit", "sleep 1 &", "cat <<EOF\nx\nEOF"] {
+            let exec = crate::sandbox::OneShotExec {
+                command: command.into(),
+                prelude: String::new(),
+                ..exec
+            };
+            for script in [
+                one_shot_script(&exec, None),
+                one_shot_script(&exec, Some("PEM")),
+            ] {
+                let parsed = std::process::Command::new("sh")
+                    .args(["-n", "-c", &script])
+                    .status()
+                    .unwrap();
+                assert!(parsed.success(), "{script}");
+            }
+        }
     }
 
     #[test]

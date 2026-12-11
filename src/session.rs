@@ -30,24 +30,29 @@
 //!   - `substrate`: the backend handle (a libkrun attach-socket path +
 //!     VMM pid, or a managed Worker origin + execution session id). Not a
 //!     secret; low-confidentiality config, not credential material.
-//!   - `attached_pid`: a local process id; not a secret. See the
-//!     hardening in `main.rs::session_detach` for why we still
-//!     validate it (pid 0/1/-1/self are rejected, ESRCH is treated
-//!     as already-detached).
 //!   - `agent_id`, `started_at`, `label`:
 //!     user-supplied or derived metadata.
 //!
 //! No credentials live in this file. The vault path stays where
 //! credentials belong (encrypted by [`crate::vault`]).
 //!
-//! ## Concurrency
+//! ## Written once
 //!
-//! [`mark_attached`] / [`mark_detached`] are read-modify-write on a
-//! single file with no lock. Two pillboxes racing to attach the same
-//! session is a UX bug, not a security one (both are user-owned).
-//! The losing writer's `attached_pid` is dropped; `session detach`
-//! will only signal whichever pid landed last. Detect by reading the
-//! file after attach if you need certainty.
+//! A record holds only what is fixed at launch and is written once, by the
+//! launch; nothing rewrites it, so there is no read-modify-write to race. What
+//! changes during a run lives where its own lifecycle does:
+//!
+//!   - who is attached: the [`AttachLease`], an `flock` on
+//!     `sessions/<id>/attach.lock` held by the attached process for as long
+//!     as it is attached, holding its pid;
+//!   - how the run ended and its result snapshot: the terminal lifecycle event
+//!     (`session.completed` / `session.failed`), read back by
+//!     [`crate::events::status::terminal_outcomes`].
+//!
+//! Records written while the record still carried `attached_pid` and
+//! `result_snapshot` read the same: a stale `attached_pid` is ignored (no
+//! lease is held), and a stored `result_snapshot` is still reported when no
+//! terminal event names one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,12 +178,6 @@ pub(crate) struct Session {
     pub(crate) agent_id: String,
     /// RFC3339 timestamp from `time::OffsetDateTime::now_utc()`.
     pub(crate) started_at: String,
-    /// PID of a currently-attached `pillbox` process, or `None` if the
-    /// session is detached. Set by [`mark_attached`] when a pillbox
-    /// starts streaming, cleared by [`mark_detached`] on exit.
-    /// `pillbox session detach <id>` sends `SIGTERM` to this pid.
-    #[serde(default)]
-    pub(crate) attached_pid: Option<i64>,
     /// Workspace snapshot the session forked from. Captured at session
     /// create time (the latest snapshot in the pillbox's rustic repo).
     /// `None` if the workspace had no snapshots yet — first run against
@@ -186,14 +185,11 @@ pub(crate) struct Session {
     /// the agent changed relative to its starting point.
     #[serde(default)]
     pub(crate) base_snapshot: Option<String>,
-    /// Workspace snapshot of the agent's result, captured by the
-    /// in-sandbox wrapper after the agent exits and passed to
-    /// `pillbox session done --result-snapshot HANDLE`. `None` until
-    /// the session finishes (or never set for runs that crashed
-    /// before the wrapper could push). `pillbox session pull <id>`
-    /// rehydrates this snapshot for post-mortem inspection.
-    #[serde(default)]
-    pub(crate) result_snapshot: Option<String>,
+    /// The result snapshot a record written before the result moved to the
+    /// terminal lifecycle event carries. Read, never written: see
+    /// [`Session::result_snapshot`].
+    #[serde(default, rename = "result_snapshot", skip_serializing)]
+    pub(crate) legacy_result_snapshot: Option<String>,
     /// Absolute RFC3339 timestamp after which `pillbox session prune`
     /// will tear this session down. Set by `pillbox run --ttl
     /// DURATION` at spawn time so per-session retention intent is
@@ -279,9 +275,8 @@ impl Session {
             pty_pid: 0,
             agent_id: "claude".to_string(),
             started_at: "2026-05-23T13:37:00Z".to_string(),
-            attached_pid: None,
             base_snapshot: None,
-            result_snapshot: None,
+            legacy_result_snapshot: None,
             expires_at: None,
             guest_cwd: String::new(),
             substrate: Substrate::Libkrun(None),
@@ -290,14 +285,28 @@ impl Session {
         }
     }
 
-    /// Stable JSON shape used by both `session list` (as an array
-    /// element) and `session info`. Keep this method (not raw serde
-    /// derive) as the single point of truth for the on-wire field set
-    /// so `--json` output stays stable as the on-disk struct evolves.
-    /// `label` is omitted when `None` to match the existing
-    /// `remote info` convention; `attached_pid` is always present
-    /// (null when detached) so consumers can branch on it.
-    pub(crate) fn to_json_value(&self) -> serde_json::Value {
+    /// The run's result snapshot: the one its terminal lifecycle event names,
+    /// else the one a pre-move record stored.
+    // A result snapshot is recorded by the terminal event, never by rewriting the record.
+    pub(crate) fn result_snapshot(
+        &self,
+        terminal: Option<&crate::events::status::Terminal>,
+    ) -> Option<String> {
+        terminal
+            .and_then(|t| t.result_snapshot().map(str::to_string))
+            .or_else(|| self.legacy_result_snapshot.clone())
+    }
+
+    /// Stable JSON shape used by `session list` (as an array element),
+    /// `session info` and the `run --json` start envelope. Keep this method
+    /// (not raw serde derive) as the single point of truth for the on-wire
+    /// field set so `--json` output stays stable as the on-disk struct
+    /// evolves. `label` is omitted when `None` to match the existing
+    /// `remote info` convention; `attached_pid` and `result_snapshot` are
+    /// always present (null when unset) so consumers can branch on them. They
+    /// are not on the record: the caller reads them from the attach lease and
+    /// the terminal event ([`RunFacts`]).
+    pub(crate) fn to_json_value(&self, facts: &RunFacts) -> serde_json::Value {
         let mut o = serde_json::Map::new();
         o.insert("id".into(), self.id.clone().into());
         if let Some(label) = &self.label {
@@ -312,13 +321,7 @@ impl Session {
         o.insert("pty_pid".into(), self.pty_pid.into());
         o.insert("agent_id".into(), self.agent_id.clone().into());
         o.insert("started_at".into(), self.started_at.clone().into());
-        o.insert(
-            "attached_pid".into(),
-            match self.attached_pid {
-                Some(p) => serde_json::Value::from(p),
-                None => serde_json::Value::Null,
-            },
-        );
+        o.insert("attached_pid".into(), facts.attached_pid.into());
         o.insert(
             "base_snapshot".into(),
             self.base_snapshot
@@ -328,10 +331,7 @@ impl Session {
         );
         o.insert(
             "result_snapshot".into(),
-            self.result_snapshot
-                .clone()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
+            facts.result_snapshot.clone().into(),
         );
         o.insert(
             "expires_at".into(),
@@ -372,17 +372,46 @@ impl Session {
     }
 }
 
+/// Session `session`'s result snapshot, read from the lifecycle sink. For
+/// many sessions, fold [`crate::events::status::terminal_outcomes`] once and
+/// call [`Session::result_snapshot`] instead.
+pub(crate) fn result_snapshot_of(pb: &Pillbox, session: &Session) -> Result<Option<String>> {
+    let terminal = crate::events::status::terminal_outcomes(pb)?;
+    Ok(session.result_snapshot(terminal.get(&session.id)))
+}
+
+/// What a session's JSON reports beside its record: who is attached (the
+/// [`AttachLease`]) and the result snapshot (the terminal event).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct RunFacts {
+    pub(crate) attached_pid: Option<i64>,
+    pub(crate) result_snapshot: Option<String>,
+}
+
+impl RunFacts {
+    /// Read both for `session` from where they live.
+    pub(crate) fn read(
+        pb: &Pillbox,
+        session: &Session,
+        terminal: Option<&crate::events::status::Terminal>,
+    ) -> Self {
+        Self {
+            attached_pid: attached_pid(pb, &session.id),
+            result_snapshot: session.result_snapshot(terminal),
+        }
+    }
+}
+
 /// The `pillbox run --json` start envelope — the one pinned
 /// `{version:1, session:{…}}` shape for every backend and lifecycle (libkrun
 /// detach, server-mode bring-up, structured and managed runs).
 /// Backends return the [`Session`]; only the CLI renders it, through this, so
 /// the schema can't drift between backends.
-pub(crate) fn started_json(session: &Session) -> String {
-    crate::paths::json_v1(vec![("session", session.to_json_value())])
+pub(crate) fn started_json(session: &Session, facts: &RunFacts) -> String {
+    crate::paths::json_v1(vec![("session", session.to_json_value(facts))])
 }
 
-/// Persist a session record. Used by both detached-start (writes the
-/// initial record) and attach (updates `attached_pid`).
+/// Persist a session record, once, at launch.
 pub(crate) fn write(pb: &Pillbox, session: &Session) -> Result<()> {
     validate_storage_id(&session.id, "session write")?;
     let body = toml::to_string(session)
@@ -487,34 +516,98 @@ pub(crate) fn delete(pb: &Pillbox, id: &str) -> Result<()> {
     SessionRegistry::delete(pb, id).map(|_| ())
 }
 
-/// Stamp the currently-running pillbox's PID into the session record.
-/// `pillbox session detach <id>` reads this to know what to SIGTERM.
-pub(crate) fn mark_attached(pb: &Pillbox, id: &str, pid: i64) -> Result<()> {
-    let mut s = read(pb, id)?.ok_or_else(|| {
-        PillboxError::runtime("session attach", format!("session `{id}` not found"))
-    })?;
-    s.attached_pid = Some(pid);
-    write(pb, &s)
+/// The session's turns: the invocations under `sessions/<id>/invocations/`,
+/// one per turn of a server agent, in the one run lifecycle text and
+/// repository execution use.
+pub(crate) fn invocations(pb: &Pillbox, id: &str) -> Result<crate::invocation::InvocationStore> {
+    crate::invocation::InvocationStore::new(&session_dir(pb, id)?.join("invocations"))
 }
 
-/// Clear the attached-pid stamp. Called on clean exit (Ctrl-A+D, peer
-/// closure, sandbox death). Failing to clear is non-fatal — the next
-/// `attach` will overwrite it.
-///
-/// No-op (no write) when the record is already detached — `reattach`'s
-/// cleanup fires this on every exit path, so the common case after a
-/// clean detach is "already None on disk; skip the write". Avoids
-/// touching the file on every helper exit just to set the same value.
-pub(crate) fn mark_detached(pb: &Pillbox, id: &str) -> Result<()> {
-    let mut s = match read(pb, id)? {
-        Some(s) => s,
-        None => return Ok(()),
-    };
-    if s.attached_pid.is_none() {
-        return Ok(());
+/// The file whose `flock` is a session's attach lease.
+const ATTACH_LOCK: &str = "attach.lock";
+
+/// The one process attached to a session's terminal. Held as an exclusive
+/// `flock` on `sessions/<id>/attach.lock` for as long as the value lives; the
+/// file holds the holder's pid. The kernel drops the lock when the holder
+/// exits, so a lease cannot outlive its process and two attaches cannot both
+/// hold it.
+#[derive(Debug)]
+pub(crate) struct AttachLease {
+    _file: fs::File,
+}
+
+/// Take the attach lease for session `id` for this process.
+pub(crate) fn attach_lease(pb: &Pillbox, id: &str) -> Result<AttachLease> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let path = session_dir(pb, id)?.join(ATTACH_LOCK);
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            let holder = fs::read_to_string(&path).unwrap_or_default();
+            return Err(PillboxError::runtime(
+                "session attach",
+                format!("session `{id}` is already attached (pid {})", holder.trim()),
+            )
+            .with_next(format!("pillbox session detach {id}"))
+            .into());
+        }
+        return Err(error).with_context(|| format!("lock {}", path.display()));
     }
-    s.attached_pid = None;
-    write(pb, &s)
+    file.set_len(0)
+        .and_then(|()| write!(file, "{}", std::process::id()))
+        .and_then(|()| file.flush())
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(AttachLease { _file: file })
+}
+
+/// The pid holding session `id`'s attach lease, or `None` when nobody is
+/// attached. Read-only: never creates the session directory.
+pub(crate) fn attached_pid(pb: &Pillbox, id: &str) -> Option<i64> {
+    use std::os::fd::AsRawFd as _;
+    let path = session_dir_path(pb, id).join(ATTACH_LOCK);
+    let file = fs::File::open(&path).ok()?;
+    // A shared lock is granted only when no attach holds the exclusive one.
+    // SAFETY: flock on a descriptor this function owns; dropping it unlocks.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return None;
+    }
+    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+        return None;
+    }
+    fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+/// Pid file a session's detached §0 producer (`pillbox __session-tailer`) writes in
+/// the session dir, so teardown can SIGTERM it and live readers can tell a producer
+/// is keeping the log fresh (and skip their own drain: the single-producer invariant).
+pub(crate) const TAILER_PID_FILE: &str = ".tailer.pid";
+
+/// The pid of a session's detached §0 producer, if its pid file is present, parseable, and positive.
+/// THE one reader of the `.tailer.pid` contract — `detached_tailer_alive` (signal-0 probe) and
+/// a substrate's teardown (SIGTERM) both go through it, so the format lives in one place.
+pub(crate) fn tailer_pid(session_dir: &Path) -> Option<i32> {
+    let pid = fs::read_to_string(session_dir.join(TAILER_PID_FILE))
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Is a detached §0 producer currently alive for this session? Pid file + a signal-0 liveness probe.
+/// Readers (`subscribe`/`ingest`) use it to DEFER their own drain — only one writer may append to the
+/// log or events double.
+pub(crate) fn detached_tailer_alive(pb: &Pillbox, s: &Session) -> bool {
+    tailer_pid(&session_dir_path(pb, &s.id)).is_some_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
 }
 
 /// Parse a `--ttl` duration like `30m`, `24h`, `7d`. Returns the
@@ -723,7 +816,7 @@ mod tests {
                 placement.is_some(),
                 "{backend}"
             );
-            let json = s.to_json_value();
+            let json = s.to_json_value(&RunFacts::default());
             assert_eq!(json["backend"], backend, "{backend}");
             assert_eq!(json["placement"], serde_json::json!(placement), "{backend}");
             assert_eq!(json["sandbox_id"], handle, "{backend}");
@@ -759,7 +852,7 @@ mod tests {
         let session = decode(legacy).expect("legacy server record parses");
         assert_eq!(session.requested_execution, None);
         assert_eq!(
-            session.to_json_value()["execution"]["requested"],
+            session.to_json_value(&RunFacts::default())["execution"]["requested"],
             serde_json::json!({
                 "status": "unavailable",
                 "reason": "legacy_record"
@@ -808,7 +901,7 @@ mod tests {
             .unwrap(),
         );
 
-        let execution = &s.to_json_value()["execution"];
+        let execution = &s.to_json_value(&RunFacts::default())["execution"];
         assert_eq!(
             execution["requested"],
             serde_json::json!({
@@ -839,7 +932,6 @@ mod tests {
             assert_eq!(back.id, s.id);
             assert_eq!(back.substrate, s.substrate);
             assert_eq!(back.pty_pid, 42);
-            assert!(back.attached_pid.is_none());
         });
     }
 
@@ -924,16 +1016,43 @@ mod tests {
     }
 
     #[test]
-    fn mark_attached_then_detached_roundtrips() {
+    fn the_attach_lease_has_one_holder_and_ends_with_it() {
         with_isolated_home("session-attach", || {
             let g = pillbox::global();
             let s = make();
             write(&g, &s).unwrap();
-            mark_attached(&g, &s.id, 12345).unwrap();
-            assert_eq!(read(&g, &s.id).unwrap().unwrap().attached_pid, Some(12345));
-            mark_detached(&g, &s.id).unwrap();
-            assert_eq!(read(&g, &s.id).unwrap().unwrap().attached_pid, None);
+            let written = fs::read(record_path(&g, &s.id)).unwrap();
+            assert_eq!(attached_pid(&g, &s.id), None);
+
+            let lease = attach_lease(&g, &s.id).unwrap();
+            assert_eq!(attached_pid(&g, &s.id), Some(i64::from(std::process::id())));
+            let second = attach_lease(&g, &s.id).unwrap_err().to_string();
+            assert!(second.contains("already attached"), "{second}");
+
+            drop(lease);
+            assert_eq!(attached_pid(&g, &s.id), None);
+            assert!(attach_lease(&g, &s.id).is_ok());
+            // Attaching never rewrites the record.
+            assert_eq!(fs::read(record_path(&g, &s.id)).unwrap(), written);
         });
+    }
+
+    #[test]
+    fn a_record_with_the_moved_fields_reads_and_never_writes_them_back() {
+        let raw = "id = \"abc123def456\"\npty_pid = 0\nagent_id = \"claude\"\n\
+                   started_at = \"2026-05-23T13:37:00Z\"\nattached_pid = 999\n\
+                   result_snapshot = \"snap-old\"\n[substrate]\nkind = \"libkrun\"\n";
+        let s = decode(raw).expect("a record with the moved fields parses");
+        assert_eq!(s.result_snapshot(None).as_deref(), Some("snap-old"));
+        let newer = crate::events::status::Terminal::Done {
+            exit_code: Some(0),
+            at: None,
+            result_snapshot: Some("snap-new".into()),
+        };
+        assert_eq!(s.result_snapshot(Some(&newer)).as_deref(), Some("snap-new"));
+        let rewritten = toml::to_string(&s).unwrap();
+        assert!(!rewritten.contains("attached_pid"), "{rewritten}");
+        assert!(!rewritten.contains("result_snapshot"), "{rewritten}");
     }
 
     #[test]
@@ -945,26 +1064,6 @@ mod tests {
             delete(&g, &s.id).unwrap();
             assert!(read(&g, &s.id).unwrap().is_none());
             delete(&g, &s.id).unwrap();
-        });
-    }
-
-    #[test]
-    fn mark_detached_is_no_op_when_already_detached() {
-        // `reattach`'s cleanup fires `mark_detached` on every exit path,
-        // including the common case where the local pump has already
-        // cleared the stamp. Re-writing the TOML to set the same
-        // `attached_pid = None` is wasted work; pin the optimization
-        // in place by checking mtime stability.
-        with_isolated_home("session-detach-noop", || {
-            let g = pillbox::global();
-            let s = make();
-            write(&g, &s).unwrap();
-            let path = SessionRegistry::path_read(&g, &s.id);
-            let mtime_a = fs::metadata(&path).unwrap().modified().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            mark_detached(&g, &s.id).unwrap();
-            let mtime_b = fs::metadata(&path).unwrap().modified().unwrap();
-            assert_eq!(mtime_a, mtime_b, "mark_detached re-wrote a no-op");
         });
     }
 

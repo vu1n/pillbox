@@ -107,7 +107,6 @@ trait LiveSession {
     fn http(&self) -> Result<Box<dyn SandboxHttp>>;              // server-mode (cap-gated)
     fn workspace_path(&self) -> Result<PathBuf>;
     fn kill(&self, resolved: &Pillbox) -> Result<()>;
-    fn score_in_sandbox(&self, /* … */) -> Result<ScoreResult>;  // cap-gated
     fn ingest(&self, resolved: &Pillbox) -> Result<usize>;       // cap-gated
 }
 
@@ -117,7 +116,7 @@ struct Caps {
     live_pty_tail: bool,      // live watch/subscribe/wait-idle for a PTY agent
     server_mode: bool,        // Integration::Server agents
     long_lived_exec: bool,    // sandbox spawn/exec/agent
-    in_sandbox_grading: bool, // score --in-sandbox + --grader-egress
+    one_shot_exec: bool,      // SandboxBackend::run_once (score --in-sandbox)
     real_egress_fence: bool,  // DNS-level allow/deny (not proxy-only)
     detached_vault: bool,     // --detach + --vault together
     post_hoc_ingest: bool,    // ingest (headless capture drain)
@@ -136,7 +135,7 @@ The docker column of this map is gone with the Docker backend.
 | `sandbox::docker::kill_session` / `libkrun::session::kill_session` | `kill` |
 | `spawn_attach_tailer` / `libkrun_server_file_tailer` / `detached_tailer_alive` | `event_source` |
 | `libkrun::session::opencode_http` (`server_http`) | `http` (docker: unsupported) |
-| `libkrun::session::score_in_sandbox` (`libkrun_score_in_sandbox`) | `score_in_sandbox` (cap) |
+| `libkrun::session::run_once` (was `score_in_sandbox`) | `SandboxBackend::run_once` (cap) |
 | `libkrun_ingest_events_file` | `ingest` (cap) |
 | `libkrun::session::workspace_path` (`libkrun_workspace_path`) | `workspace_path` |
 

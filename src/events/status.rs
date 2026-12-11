@@ -118,11 +118,14 @@ pub(crate) enum Terminal {
         exit_code: Option<i64>,
         /// The lifecycle line's `ended_at`, when it carried one.
         at: Option<String>,
+        /// The result snapshot the run pushed, when it named one.
+        result_snapshot: Option<String>,
     },
     Failed {
         reason: String,
         exit_code: Option<i64>,
         at: Option<String>,
+        result_snapshot: Option<String>,
     },
 }
 
@@ -130,6 +133,18 @@ impl Terminal {
     fn at(&self) -> Option<&str> {
         match self {
             Terminal::Done { at, .. } | Terminal::Failed { at, .. } => at.as_deref(),
+        }
+    }
+
+    /// The run's result snapshot: this is where a session's result lives.
+    pub(crate) fn result_snapshot(&self) -> Option<&str> {
+        match self {
+            Terminal::Done {
+                result_snapshot, ..
+            }
+            | Terminal::Failed {
+                result_snapshot, ..
+            } => result_snapshot.as_deref(),
         }
     }
 }
@@ -148,6 +163,8 @@ struct LifecycleLine {
     exit_code: Option<i64>,
     #[serde(default)]
     ended_at: Option<String>,
+    #[serde(default)]
+    result_snapshot: Option<String>,
 }
 
 /// Fold the shared lifecycle sink once into the latest terminal outcome per
@@ -170,21 +187,30 @@ pub(crate) fn terminal_outcomes(pb: &Pillbox) -> Result<HashMap<String, Terminal
         let Ok(parsed) = serde_json::from_str::<LifecycleLine>(line) else {
             continue;
         };
+        if parsed.session_id.is_empty() {
+            continue;
+        }
+        // A later terminal line that names no snapshot keeps the run's recorded one.
+        let result_snapshot = parsed.result_snapshot.or_else(|| {
+            out.get(&parsed.session_id)
+                .and_then(Terminal::result_snapshot)
+                .map(str::to_string)
+        });
         let outcome = match parsed.event.as_str() {
             "session.completed" => Terminal::Done {
                 exit_code: parsed.exit_code,
                 at: parsed.ended_at,
+                result_snapshot,
             },
             "session.failed" => Terminal::Failed {
                 reason: parsed.reason.unwrap_or_default(),
                 exit_code: parsed.exit_code,
                 at: parsed.ended_at,
+                result_snapshot,
             },
             _ => continue,
         };
-        if !parsed.session_id.is_empty() {
-            out.insert(parsed.session_id, outcome);
-        }
+        out.insert(parsed.session_id, outcome);
     }
     Ok(out)
 }
@@ -271,7 +297,7 @@ pub(crate) fn summarize(
     let status = match terminal {
         Some(Terminal::Failed { .. }) => SessionStatus::Failed,
         Some(Terminal::Done { .. }) => SessionStatus::Done,
-        None if session.result_snapshot.is_some() => SessionStatus::Done,
+        None if session.result_snapshot(None).is_some() => SessionStatus::Done,
         None if pending_input => SessionStatus::NeedsInput,
         None => SessionStatus::Running,
     };
@@ -405,7 +431,7 @@ pub(crate) fn conditions(
         ),
         SessionStatus::Done => {
             let (message, at) = match terminal {
-                Some(Terminal::Done { exit_code, at }) => (
+                Some(Terminal::Done { exit_code, at, .. }) => (
                     format!("completed{}", exit_suffix(*exit_code)),
                     at.as_deref(),
                 ),
@@ -425,6 +451,7 @@ pub(crate) fn conditions(
                     reason,
                     exit_code,
                     at,
+                    ..
                 }) => (
                     format!(
                         "{}{}",
@@ -446,7 +473,7 @@ pub(crate) fn conditions(
             )
         }
     };
-    let result = match &session.result_snapshot {
+    let result = match &session.result_snapshot(terminal) {
         Some(handle) => Condition::new(
             "ResultAvailable",
             true,
@@ -518,8 +545,6 @@ mod tests {
     fn sess(id: &str) -> Session {
         let mut s = Session::test_fixture();
         s.id = id.into();
-        s.attached_pid = None;
-        s.result_snapshot = None;
         s
     }
 
@@ -532,10 +557,12 @@ mod tests {
                 reason: "boom".into(),
                 exit_code: Some(1),
                 at: None,
+                result_snapshot: None,
             };
             let done = Terminal::Done {
                 exit_code: Some(0),
                 at: None,
+                result_snapshot: None,
             };
             assert_eq!(
                 derive(&pb, &s, Some(&failed)).unwrap(),
@@ -546,11 +573,33 @@ mod tests {
     }
 
     #[test]
-    fn persisted_result_snapshot_means_done() {
+    fn a_later_terminal_line_without_a_snapshot_keeps_the_recorded_one() {
+        with_isolated_home("status-repeat-done", || {
+            let pb = crate::pillbox::global();
+            let done = |snap: Option<&str>| crate::events::EventType::SessionCompleted {
+                exit_code: Some(0),
+                trace_path: None,
+                result_snapshot: snap.map(str::to_string),
+            };
+            crate::events::record_session_end(&pb, done(Some("snap-1")), "dddd11112222", None)
+                .unwrap();
+            crate::events::record_session_end(&pb, done(None), "dddd11112222", None).unwrap();
+            let outcomes = terminal_outcomes(&pb).unwrap();
+            assert_eq!(outcomes["dddd11112222"].result_snapshot(), Some("snap-1"));
+            // A later line that names a snapshot replaces it.
+            crate::events::record_session_end(&pb, done(Some("snap-2")), "dddd11112222", None)
+                .unwrap();
+            let outcomes = terminal_outcomes(&pb).unwrap();
+            assert_eq!(outcomes["dddd11112222"].result_snapshot(), Some("snap-2"));
+        });
+    }
+
+    #[test]
+    fn a_pre_move_record_with_a_result_snapshot_reads_done() {
         with_isolated_home("status-resultsnap", || {
             let pb = crate::pillbox::global();
             let mut s = sess("bbbb11112222");
-            s.result_snapshot = Some("snap".into());
+            s.legacy_result_snapshot = Some("snap".into());
             assert_eq!(derive(&pb, &s, None).unwrap(), SessionStatus::Done);
         });
     }
@@ -627,6 +676,7 @@ mod tests {
                 reason: "boom".into(),
                 exit_code: Some(3),
                 at: Some("2026-01-01T00:01:00Z".into()),
+                result_snapshot: None,
             };
             let d = summarize(&pb, &s, Some(&failed)).unwrap();
             let c = conditions(&s, &d, Some(&failed));
@@ -641,13 +691,23 @@ mod tests {
             assert_eq!(by_type(&c, "AwaitingInput").status, "False");
 
             // A pushed result: ResultAvailable True with the handle and pull verb.
-            s.result_snapshot = Some("abc123".into());
-            let d = summarize(&pb, &s, None).unwrap();
-            let c = conditions(&s, &d, None);
+            let done = Terminal::Done {
+                exit_code: Some(0),
+                at: None,
+                result_snapshot: Some("abc123".into()),
+            };
+            let d = summarize(&pb, &s, Some(&done)).unwrap();
+            let c = conditions(&s, &d, Some(&done));
             let result = by_type(&c, "ResultAvailable");
             assert_eq!((result.status, result.reason), ("True", "SnapshotPushed"));
             assert!(result.message.contains("abc123") && result.message.contains("session pull"));
-            // …and the snapshot alone proves completion (no lifecycle line).
+            assert_eq!(by_type(&c, "Finished").message, "completed (exit 0)");
+            // A pre-move record's stored snapshot alone still proves completion.
+            let mut legacy = s.clone();
+            legacy.legacy_result_snapshot = Some("abc123".into());
+            let d = summarize(&pb, &legacy, None).unwrap();
+            let c = conditions(&legacy, &d, None);
+            assert_eq!(by_type(&c, "ResultAvailable").status, "True");
             assert_eq!(
                 by_type(&c, "Finished").message,
                 "completed (result snapshot recorded)"
@@ -806,6 +866,7 @@ mod tests {
                 Some(&Terminal::Done {
                     exit_code: Some(0),
                     at: Some("2026-01-01T00:00:09Z".into()),
+                    result_snapshot: None,
                 })
             );
             assert_eq!(
@@ -814,6 +875,7 @@ mod tests {
                     reason: "nope".into(),
                     exit_code: Some(2),
                     at: None,
+                    result_snapshot: None,
                 })
             );
             assert!(!map.contains_key("s3"));

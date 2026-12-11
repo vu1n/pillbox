@@ -140,8 +140,10 @@ Each normal local `pillbox run` boots a fresh libkrun microVM with:
 - vsock control/attach channels instead of a host daemon API;
 - guest networking terminated by the host-owned smoltcp + MITM broker, where
   destination binding, stub swap, and egress policy are enforced;
-- a pillbox-owned ingest denylist that excludes credential files, key material,
-  `.env` secrets, and other sensitive paths from workspace snapshots.
+- one pillbox-owned secret table (`crates/credentials`) that keeps credential
+  files, key material, `.env` secrets and credential directories out of every
+  workspace snapshot (rustic `push` filters with it) and scrubs them from every
+  host tree cloned for a guest.
 
 The OCI runner filesystem is still pulled/unpacked through Docker and cached as
 the libkrun rootfs. That is a tracked migration debt, not a supported
@@ -182,17 +184,16 @@ A detached local session is a long-lived libkrun microVM plus a local session
 record. Its credential/egress broker is owned with the VM, so libkrun supports
 detached vaulted runs.
 
-`pillbox session detach <id>` SIGTERMs the `attached_pid` recorded
-in the session TOML. The recorded pid is validated before
-signalling:
-
-- Refused if `pid <= 1` (init / reserved).
-- Refused if it equals the calling process's own pid.
-- A `kill(pid, 0)` liveness probe runs first — on `ESRCH` (no such
-  process), the stale `attached_pid` stamp is cleared and the
-  command exits successfully without sending SIGTERM. This
-  defeats pid-reuse against a session whose previous attacher
-  crashed.
+`pillbox session detach <id>` SIGTERMs the process holding the
+session's attach lease: an exclusive `flock` on
+`sessions/<id>/attach.lock`, held by the attached pillbox for as long
+as it is attached, with its pid in the file. The kernel releases the
+lock when that process exits, so a pid left behind by a crashed
+attacher is never signalled: nobody holds the lease, and detach
+reports the session as already detached. The file's content is
+user-writable, so a pid `<= 1` or the caller's own pid is refused.
+The session record itself is written once at launch and never
+rewritten.
 
 Session records themselves contain only opaque resource handles
 (sandbox ids, pids) — no credentials, no secrets. The threat from

@@ -116,14 +116,39 @@ pub(crate) fn open_or_create(root: &Path, rel: &Path, mode: u32) -> Result<File>
     let names = plain_components(rel)?;
     let dir = open_parent(root, &names, true)?.expect("open_parent creates when asked");
     let leaf = names.last().expect("non-empty");
-    let flags =
-        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, mode) };
+    let fd = open_or_create_at(&dir, leaf, mode);
     let file = checked_file(fd, root, rel)?;
     // The mode is set before any content is written, so content never sits under an old mode.
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     Ok(file)
+}
+
+/// Open `leaf` in `dir`, creating it when absent; returns the raw fd (or -1 with
+/// errno set). Two callers racing to create one file both get it.
+fn open_or_create_at(dir: &OwnedFd, leaf: &CString, mode: u32) -> libc::c_int {
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // Create only with O_EXCL and open an existing file without O_CREAT: macOS can fail a
+    // plain O_CREAT open with ENOENT while another thread is creating the same file.
+    for _ in 0..8 {
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, 0) };
+        if fd >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+            return fd;
+        }
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                leaf.as_ptr(),
+                flags | libc::O_CREAT | libc::O_EXCL,
+                mode,
+            )
+        };
+        if fd >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return fd;
+        }
+        // Another caller created it between the two opens: open theirs.
+    }
+    unsafe { libc::openat(dir.as_raw_fd(), leaf.as_ptr(), flags, 0) }
 }
 
 /// Atomically replace `root/rel` with `bytes` at `mode`: a fresh temp file in the
@@ -303,6 +328,26 @@ mod tests {
         );
         assert_eq!(read(&clone, Path::new(".pillbox/none")).unwrap(), None);
         assert_eq!(read(&clone, Path::new("none/x")).unwrap(), None);
+    }
+
+    #[test]
+    fn callers_racing_to_create_one_file_all_open_it() {
+        for _ in 0..50 {
+            let (_tmp, clone, _) = setup();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let (clone, barrier) = (clone.clone(), std::sync::Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        open_or_create(&clone, Path::new("x.lock"), 0o600).map(|_| ())
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        }
     }
 
     #[test]

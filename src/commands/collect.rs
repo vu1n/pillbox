@@ -95,9 +95,11 @@ pub(crate) fn collect(
     // collected dirs, so an orchestrator treats a non-zero exit as untrusted
     // output. One wanting "collect whatever's ready" filters the session list
     // itself (it knows what finished via wait-idle / score).
+    let terminal = crate::events::status::terminal_outcomes(resolved)?;
+    let result_of = |s: &session::Session| s.result_snapshot(terminal.get(&s.id));
     let pending: Vec<&str> = resolved_sessions
         .iter()
-        .filter(|s| s.result_snapshot.is_none() && live_workspace_clone(s).is_none())
+        .filter(|s| result_of(s).is_none() && live_workspace_clone(s).is_none())
         .map(|s| s.id.as_str())
         .collect();
     if let Some(first) = pending.first() {
@@ -147,10 +149,12 @@ pub(crate) fn collect(
     let mut entries = Vec::with_capacity(resolved_sessions.len());
     for s in &resolved_sessions {
         let dir = to_dir.join(&s.id);
-        let source = match rehydrate_result(resolved, s, &dir, "collect")? {
-            RehydrateSource::Snapshot(_) => "snapshot",
-            RehydrateSource::LiveClone => "live_clone",
-        };
+        let result_snapshot = result_of(s);
+        let source =
+            match rehydrate_result(s, result_snapshot.as_deref(), resolved, &dir, "collect")? {
+                RehydrateSource::Snapshot(_) => "snapshot",
+                RehydrateSource::LiveClone => "live_clone",
+            };
         let base_git_anchor = anchor_of(&anchors, s.base_snapshot.as_deref());
         let git_ref = match &repo_root {
             Some(root) => Some(write_result_ref(
@@ -163,9 +167,9 @@ pub(crate) fn collect(
         };
         entries.push(CollectEntry {
             session: s.id.clone(),
-            result_git_anchor: anchor_of(&anchors, s.result_snapshot.as_deref()),
+            result_git_anchor: anchor_of(&anchors, result_snapshot.as_deref()),
             base_snapshot: s.base_snapshot.clone(),
-            result_snapshot: s.result_snapshot.clone(),
+            result_snapshot,
             base_git_anchor,
             dir,
             source,
@@ -427,7 +431,6 @@ mod tests {
             // unfinished.
             let mut s = Session::test_fixture();
             s.id = Session::new_id();
-            s.result_snapshot = None;
             session::write(&g, &s).unwrap();
 
             let err = collect(&g, vec![s.id.clone()], None, false, true)
@@ -447,8 +450,18 @@ mod tests {
             // though this record claims a result.
             let mut s = Session::test_fixture();
             s.id = "deadbeefXYZ1".into();
-            s.result_snapshot = Some("f".repeat(64));
             session::write(&g, &s).unwrap();
+            crate::events::record_session_end(
+                &g,
+                crate::events::EventType::SessionCompleted {
+                    exit_code: Some(0),
+                    trace_path: None,
+                    result_snapshot: Some("f".repeat(64)),
+                },
+                &s.id,
+                Some(&s),
+            )
+            .unwrap();
 
             let err = collect(&g, vec![s.id.clone()], None, false, true)
                 .unwrap_err()

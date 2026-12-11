@@ -1,4 +1,5 @@
-//! Durable ownership for one foreground execution. A recorded claim is never relaunched.
+//! The one run lifecycle: a sealed, durably owned invocation. A recorded claim is never relaunched.
+//! Text and repository execution are each one invocation; a session is a sequence of them.
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;

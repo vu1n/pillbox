@@ -400,6 +400,29 @@ pub(crate) fn emit_session_event(
     session_id: &str,
     session: Option<&Session>,
 ) {
+    let name = ty.as_str();
+    warn_on_sink_error("jsonl", name, emit(pb, ty, session_id, session));
+}
+
+/// Record how a session ended: [`emit_session_event`], except that a failed
+/// write to the lifecycle sink is an error. The terminal line is where a run's
+/// outcome and result snapshot live, so losing it loses the result.
+pub(crate) fn record_session_end(
+    pb: &Pillbox,
+    ty: EventType,
+    session_id: &str,
+    session: Option<&Session>,
+) -> Result<()> {
+    debug_assert!(matches!(
+        ty,
+        EventType::SessionCompleted { .. } | EventType::SessionFailed { .. }
+    ));
+    emit(pb, ty, session_id, session)
+}
+
+/// Fan one event out to every sink; returns the JSONL sink's result (the
+/// others warn and never fail the caller).
+fn emit(pb: &Pillbox, ty: EventType, session_id: &str, session: Option<&Session>) -> Result<()> {
     // Compute attrs ONCE so all sinks render from the same snapshot —
     // otherwise per-sink `now_rfc3339()` calls would produce
     // `ended_at` values differing by microseconds and downstream
@@ -407,9 +430,8 @@ pub(crate) fn emit_session_event(
     let attrs = build_attributes(&ty, session_id, session);
     let payload = jsonl::render(&attrs);
     let name = ty.as_str();
-    // JSONL is the always-on sink. Failures fall through to a warning;
-    // we don't want a missing state dir to abort the agent run.
-    warn_on_sink_error("jsonl", name, jsonl::sink_emit(pb, &payload));
+    // JSONL is the always-on sink and the lifecycle record.
+    let recorded = jsonl::sink_emit(pb, &payload);
     // Webhook sink — only fires if the env var is set. Sandbox-side
     // pillbox uses this to ferry terminal events back to whoever is
     // listening (typically the orchestrator).
@@ -419,9 +441,7 @@ pub(crate) fn emit_session_event(
         }
     }
     // OTel span sink — sandbox-only, terminal-only, requires
-    // SESSION_STARTED_AT_ENV. Fires BEFORE the log sink so a
-    // synchronous exporter failure surfaces as a warning before the
-    // log line claims success. Borrows `attrs` (log sink consumes).
+    // SESSION_STARTED_AT_ENV. Borrows `attrs` (log sink consumes).
     warn_on_sink_error(
         "otel-span",
         name,
@@ -430,6 +450,7 @@ pub(crate) fn emit_session_event(
     // OTel log sink — fires if OTEL_EXPORTER_OTLP_ENDPOINT is set.
     // Consumes `attrs` (last sink to touch them).
     warn_on_sink_error("otel", name, otel::log_sink_emit(&ty, attrs));
+    recorded
 }
 
 /// One-place warning formatter so each sink only adds a

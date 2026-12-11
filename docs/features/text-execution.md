@@ -9,14 +9,14 @@ paths:
   - "src/execution/claude_text.rs"
   - "src/execution/claude_text/**"
   - "src/execution/opencode.rs"
-  - "src/execution/store.rs"
+  - "src/invocation.rs"
   - "src/sandbox/libkrun/text_harness.rs"
   - "scripts/smoke/test_claude_text_bridge.py"
   - "scripts/smoke/claude-text-offline.py"
 entry:
   - "src/commands/text.rs:execute"
   - "src/execution/microvm/text_v2.rs:TextRequestV2"
-  - "src/execution/store.rs:InvocationStore"
+  - "src/invocation.rs:InvocationStore"
 tests:
   - "src/commands/text.rs:text_claim_reuses_exact_request_and_interrupts_lost_owner"
   - "src/execution/microvm/text_v2.rs:a_malformed_request_is_refused_before_any_claim"

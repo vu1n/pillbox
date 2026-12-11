@@ -22,6 +22,7 @@ tests:
   - "src/commands/eval.rs:eval_never_grades_a_cell_tree_on_the_host"
   - "src/commands/eval.rs:a_cell_editing_a_protected_test_does_not_change_its_grade"
   - "src/commands/eval.rs:verify_grader_files_land_in_the_grade_tree_only"
+  - "src/commands/session/grader.rs:dropped_grader_is_nobody_and_the_marker_follows_the_runuser_check"
   - "scripts/smoke/dispatch.sh"
   - "scripts/smoke/dispatch-segments.sh"
 ---
@@ -51,6 +52,7 @@ Create a base snapshot/bookmark and a verifier, then use `pillbox dispatch --fro
 - `eval` grades each cell through the same `commands::grading::grade_worker` as dispatch: a frozen copy of the live workspace, protected paths restored from the trusted base, scored only in the grader microVM, privileges dropped. Its spec's `[verify]` `grader_egress`/`protect`/`no_default_protect`/`grader_files` are dispatch's grading flags, validated by the same `commands::grading::grade_protect_set` (default: offline, default protected set). The base is the spec's `from_bookmark` restored, else a copy of the workspace directory (spec `workspace`, project dir or cwd) taken before the first cell. A build without libkrun refuses to start `eval`, as it refuses `dispatch`.
 - `ScoreRequest` has no `Default`: every caller writes `in_sandbox`, so grading on the host is never an omitted field. Only `session score` without `--in-sandbox` and dispatch's `--baseline-check` (the trusted bookmark, via `grade_dir`) grade on the host.
 - Inspect `pulled_to`, not only winner/exit status; result recovery can fail separately.
+- Every worker turn after a launch, and every eval cell's prompt, is one `session::turn`: an invocation of the session that blocks until the turn ends (dispatch bounds it by `PILLBOX_DISPATCH_TURN_TIMEOUT`, default 1800 s; eval by the spec's `max_seconds`). A turn the agent ended, even failed with `run_failed` or `agent_error`, is still graded; a turn never delivered or not seen to end (interrupted, cancelled) errors that worker or cell instead of being graded.
 - Dispatch never re-executes `pillbox` or parses CLI `--json`; a fork that comes back as anything but a detached/server session (or a structured run that exited 0) errors that worker (`Started::into_live_session`).
 - Forks run `run::start` inside the long-lived dispatch process, so each detached `__krun-vmm`/`__session-tailer` child is a `sandbox::DetachedChild` whose `Drop` hands it to a waiter thread; a bare dropped `Child` that exits would stay a zombie that the tailer's signal-0 liveness probe reads as alive, and `wait_idle` would never start a replacement tailer.
 - A general Ghost planner/conductor DAG remains design history, not a feature implied by the implemented segment chain.

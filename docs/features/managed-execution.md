@@ -12,6 +12,7 @@ entry:
   - "cloudflare-spike/src/execution_service.ts:ExecutionService"
   - "cloudflare-spike/src/execution_store.ts"
 tests:
+  - "src/sandbox/managed.rs:mcp_is_refused_before_managed_state_or_external_access"
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_rejects_same_session_without_cross_session_contention"
   - "src/sandbox/managed/execution_client.rs:managed_turn_lock_releases_while_an_inherited_descriptor_stays_open"
   - "src/sandbox/managed.rs:mcp_is_refused_before_managed_state_or_external_access"
@@ -53,3 +54,5 @@ From `cloudflare-spike/`, run `npm ci`, `npm test`, `npx tsc --noEmit` and `npm 
 - Managed execution has no MCP wiring: `--mcp` and `--mcp-token` are a usage error, raised before any session, snapshot or credential state is written.
 - A finished managed run records its result snapshot on its terminal `SessionCompleted` event, not in the session record (which is written once); `session pull <id>` rehydrates from there.
 - No burn-in harness exists; a preview deployment needs a new Pillbox-recorded burn-in, and passing local tests does not authorize deployment.
+- `--mcp` and `--mcp-token` are refused on managed runs as a usage error, before any session, snapshot or credential state is written: managed execution has no MCP wiring, and they must never be silently ignored.
+- A managed session's handle is its record's `Substrate::Managed` (`src/sandbox/substrate.rs`), not JSON in `sandbox_id`; handle fields a newer pillbox wrote are kept in `ManagedHandle::extra` so a rewrite never drops them.

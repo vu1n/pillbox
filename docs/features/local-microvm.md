@@ -26,6 +26,8 @@ tests:
   - "src/sandbox/libkrun/http.rs:a_silent_guest_errors_at_the_timeout"
   - "src/sandbox/libkrun/http.rs:a_guest_that_reads_a_trickle_errors_at_the_deadline"
   - "src/sandbox/libkrun/rootfs_backing.rs:identity_survives_a_reboot_renumbering_the_volume"
+  - "src/sandbox/mod.rs:the_microvm_substrate_imports_no_command"
+  - "src/sandbox/libkrun/session.rs:one_shot_command_runs_only_after_the_mount_and_prelude_succeed"
   - "scripts/smoke/libkrun.sh"
 ---
 
@@ -51,6 +53,7 @@ With the macOS libkrun toolchain, runner image and agent auth prepared, build/si
 ## Gotchas
 
 - GitHub macOS CI compiles/links and runs non-VM tests; it cannot prove HVF boot.
+- Nothing under `src/sandbox/libkrun` imports `crate::commands` (a test enforces it). Session state the substrate needs (the detached tailer's pid and liveness) lives in `src/session.rs`; a grader reaches the microVM as a `sandbox::OneShotExec` its caller builds, and `run_once` only mounts, runs the prelude, then the command.
 - Fresh OCI exports still need Docker as image plumbing (`src/sandbox/oci.rs`, the only file that runs `docker`). The Docker execution backend is deleted: `PILLBOX_BACKEND=docker` is a usage error, and an old docker record is `Substrate::Retired` — listed and removable, never driven.
 - `SubstrateKind::backend` is the one place a substrate kind becomes a backend; on the build without the `libkrun` feature (the in-guest tools build) its libkrun arm is an exit-2 usage error. Only code that names `crate::sandbox::libkrun` is feature-gated.
 - A rebuild can replace the signed binary; use the build/sign script before a manual VM run.

@@ -373,14 +373,15 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
             !matches!(component, "" | "." | ".." | ".git"),
             "file path contains an invalid component"
         );
-        // These are the immutable directory exclusions in workspace::ingest.
+        // A path through a secret directory is never granted (pillbox_credentials' table).
         ensure!(
-            !matches!(component, ".ssh" | ".aws" | ".gnupg"),
+            !pillbox_credentials::is_secret_dir(component),
             "file path names a secret directory"
         );
     }
+    // A secret file is never granted, whatever its directory (pillbox_credentials' table).
     ensure!(
-        !crate::workspace::ingest::is_secret_basename(path.rsplit('/').next().unwrap_or(path)),
+        !pillbox_credentials::is_secret_file(path.rsplit('/').next().unwrap_or(path)),
         "file path names an excluded secret file"
     );
     Ok(())

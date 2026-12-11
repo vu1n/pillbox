@@ -12,8 +12,8 @@ use crate::execution::evidence::ExecutionEvidence;
 use crate::execution::files::{FileBroker, FileTree};
 use crate::execution::native::{self, NativeLimits};
 use crate::execution::protocol::{self, CodexProfile};
-use crate::execution::store::OwnedInvocation;
 use crate::execution::{snapshot, verifier, *};
+use crate::invocation::OwnedInvocation;
 use crate::pillbox::Pillbox;
 use crate::sandbox::libkrun::repository::{self, BuilderInput, VerifierInput, VmLimits};
 

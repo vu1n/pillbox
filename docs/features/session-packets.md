@@ -39,7 +39,7 @@ Engine callers such as Stratus can transfer a workspace and harness state betwee
 
 ## Gotchas
 
-- Packet exclusions differ from workspace ingest: source key fixtures must survive a packet round trip, but harness credential files and their SQLite sidecars must not.
+- A packet applies `pillbox_credentials::is_never_packed`, not the crate's secret rules that workspace snapshots and the sandbox scrub apply: source key fixtures must survive a packet round trip, but harness credential files and their SQLite sidecars must not. Moving a packet onto the secret rules would change its bytes, which the golden test pins.
 - The output packet cannot be inside either packed tree.
 - Credential file names come from the `pillbox-credentials` crate (`crates/credentials/`). `AgentSpec::cred_sentinel` is an `AgentCredential`, which only that crate's `agent_credentials!` table can make, and the same table generates `AGENT_CREDENTIALS`; so every agent's credential file is excluded from the harness tree by construction.
 - The golden fixture pins the format: a change that alters its repacked bytes changes the format and needs a new format id.

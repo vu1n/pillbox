@@ -130,7 +130,7 @@ pub(super) fn grade_result(spec: &GraderSpec, code: i32, raw: String) -> GradeRe
 const GRADER_STARTED_MARKER: &str = "\u{1e}PBSTART";
 
 /// The guest shell command that prints [`GRADER_STARTED_MARKER`].
-pub(crate) const GRADER_STARTED_PRINTF: &str = r"printf '\n\036PBSTART\n'";
+const GRADER_STARTED_PRINTF: &str = r"printf '\n\036PBSTART\n'";
 
 /// `sitecustomize.py` for an unprivileged (dropped) grader. With
 /// `PYTHONSAFEPATH=1` Python no longer puts the cwd or script dir FIRST on
@@ -192,15 +192,15 @@ const PY_BOOTSTRAP_DIR: &str = "/tmp/.pillbox-py";
 
 /// `runuser` in the Debian runner image. It is in `sbin`, which the grader's
 /// PATH (`guest_path`) leaves out, so the dropped grader names it absolutely.
-pub(crate) const RUNUSER: &str = "/usr/sbin/runuser";
+const RUNUSER: &str = "/usr/sbin/runuser";
 
 /// Guest setup that runs as root right before a grader drops to `nobody`: the
 /// grader env (`HOME`, no bytecode, the Python bootstrap, and git's
 /// `safe.directory`, since `nobody` doesn't own the mounted tree and git would
 /// otherwise refuse it as dubious ownership; every repo in the VM is the
-/// worker's anyway). An `&&` chain with
-/// no `;`, so the caller's `mount && cd &&` prefix still gates the marker.
-pub(crate) fn dropped_grader_setup() -> String {
+/// worker's anyway). An `&&` chain with no `;`, so a failed step stops the
+/// marker and the grader.
+fn dropped_grader_setup() -> String {
     format!(
         "export HOME=/tmp PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1 PYTHONPATH={PY_BOOTSTRAP_DIR} \
          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*' \
@@ -208,6 +208,30 @@ pub(crate) fn dropped_grader_setup() -> String {
          && chmod 755 {PY_BOOTSTRAP_DIR} && chmod 644 {PY_BOOTSTRAP_DIR}/sitecustomize.py",
         sh_quote(&py_bootstrap())
     )
+}
+
+/// How the grader microVM launches `cmd`: the `(prelude, command)` pair the
+/// substrate's one-shot exec runs. The prelude prints the start marker last, so
+/// [`grader_output_after_start`] finds it only once setup succeeded.
+/// `drop_privileges` runs the grader as `nobody`: the grade tree has already
+/// been mode-locked on the host, and root could `chmod` that lock off.
+pub(super) fn sandbox_launch(cmd: &str, drop_privileges: bool) -> (String, String) {
+    if drop_privileges {
+        // `&&` through the marker: a missing `runuser` must never look like the
+        // grader started.
+        (
+            format!(
+                "{} && [ -x {RUNUSER} ] && {GRADER_STARTED_PRINTF}",
+                dropped_grader_setup()
+            ),
+            format!(
+                "{RUNUSER} -u nobody --preserve-environment -- sh -c {}",
+                sh_quote(cmd)
+            ),
+        )
+    } else {
+        (GRADER_STARTED_PRINTF.to_string(), cmd.to_string())
+    }
 }
 
 /// Strip the grader microVM's console output down to what the grader printed.
@@ -657,6 +681,31 @@ mod tests {
         if env.status.code() != Some(127) {
             assert_eq!(String::from_utf8_lossy(&env.stdout).trim(), "*", "{setup}");
         }
+    }
+
+    #[test]
+    fn dropped_grader_is_nobody_and_the_marker_follows_the_runuser_check() {
+        let (prelude, command) = sandbox_launch("sh tests/check.sh", true);
+        // Absolute: the grader PATH has no sbin, where Debian keeps runuser.
+        let check = prelude.find("[ -x /usr/sbin/runuser ]").unwrap();
+        let marker = prelude.find("PBSTART").unwrap();
+        assert!(
+            check < marker && prelude.ends_with(GRADER_STARTED_PRINTF),
+            "{prelude}"
+        );
+        assert!(
+            !prelude.contains(';'),
+            "a semicolon in the prelude breaks the mount && chain: {prelude}"
+        );
+        assert!(prelude.contains("PYTHONDONTWRITEBYTECODE=1"), "{prelude}");
+        assert!(prelude.contains("PYTHONSAFEPATH=1"), "{prelude}");
+        assert_eq!(
+            command,
+            "/usr/sbin/runuser -u nobody --preserve-environment -- sh -c 'sh tests/check.sh'"
+        );
+        let (prelude, command) = sandbox_launch("true", false);
+        assert_eq!(prelude, GRADER_STARTED_PRINTF);
+        assert_eq!(command, "true");
     }
 
     #[test]

@@ -563,8 +563,7 @@ impl CommitGuard {
 }
 
 /// CoW-clone the workspace (so the base is the immutable fork point) and scrub
-/// secret files from the clone using the canonical `workspace::ingest` denylist.
-/// Returns the clone dir to share.
+/// secret files from the clone. Returns the clone dir to share.
 fn cow_clone_and_scrub(src: &Path) -> Result<PathBuf> {
     let clone = krun_cache_dir()?
         .join("ws")
@@ -581,7 +580,8 @@ fn cow_clone_and_scrub(src: &Path) -> Result<PathBuf> {
              (filesystem has no reflink support)"
         );
     }
-    crate::workspace::ingest::scrub_secrets(&clone)?;
+    // A host tree holds no secret file once it is cloned for a guest.
+    crate::workspace::scrub::scrub_secrets(&clone)?;
     metadata::prepare_guest_clone_metadata(&clone)?;
     Ok(clone)
 }

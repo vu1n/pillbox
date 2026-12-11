@@ -62,28 +62,10 @@ impl Tree {
     }
 }
 
-/// SQLite companions of a database file: an unflushed write (a token refresh
-/// in WAL mode, say) lives in these, not in the database itself.
-const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-/// Is `name` a credential file that must not enter a packet from `tree`? Every
-/// tree drops the basenames in `pillbox_credentials::NEVER_PACKED`; the
-/// harness tree also drops every agent credential's basename (`auth.json`,
-/// `opencode.db`, …) and its SQLite sidecars, since that tree is an agent
-/// home's state.
+/// Is `name` a credential file that must not enter a packet from `tree`?
+// What a packet carries out of a box is pillbox_credentials' persisted-from-box rule, unchanged by the secret rules.
 fn is_credential(tree: Tree, name: &str) -> bool {
-    let basename = |path: &'static str| path.rsplit('/').next();
-    pillbox_credentials::NEVER_PACKED
-        .iter()
-        .any(|p| basename(p) == Some(name))
-        || (tree == Tree::Harness
-            && pillbox_credentials::AGENT_CREDENTIALS.iter().any(|p| {
-                let sentinel = p.file_name();
-                name == sentinel
-                    || SQLITE_SIDECARS
-                        .iter()
-                        .any(|suffix| name.strip_suffix(suffix) == Some(sentinel))
-            }))
+    pillbox_credentials::is_never_packed(name, tree == Tree::Harness)
 }
 
 /// `packet.json`. Closed: unknown fields are refused, and absent optionals are

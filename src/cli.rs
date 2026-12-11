@@ -350,15 +350,25 @@ pub(crate) enum SessionAction {
     /// Tear down the backend resources (kill the sandbox) and remove
     /// the session record. Idempotent.
     Rm { id: String },
-    /// Drive a running (detached) session: push text to its agent's PTY as if
-    /// typed — the programmatic SendInput half (pair with `session subscribe`
-    /// to read the response). Bytes are sent as-is; add a trailing newline to
-    /// submit a prompt to a TUI agent. libkrun PTY/server sessions and the
-    /// managed structured-agent path implement this through `LiveSession`.
+    /// Drive a running (detached) session. For a server agent this is one
+    /// turn: it is recorded as an invocation of the session, sent, and the
+    /// command waits until the agent goes idle, finishes or fails, then exits 0
+    /// only if the turn completed. Re-sending with the same `--invocation-id`
+    /// reads that turn's record back and never prompts the agent twice. For a
+    /// PTY agent the text is keystrokes inside its one run: sent as-is (add a
+    /// trailing newline to submit to a TUI) and the command returns at once.
     Send {
         id: String,
-        /// Text to send (as-is). Include a trailing newline/`\r` to submit.
+        /// Text to send (as-is). Include a trailing newline/`\r` to submit to a PTY agent.
         text: String,
+        /// Name this turn so a retry is exact (server agents). Default: a fresh id,
+        /// printed on stderr.
+        #[arg(long, value_name = "ID")]
+        invocation_id: Option<String>,
+        /// Stop waiting for the turn after this many seconds (server agents); the
+        /// turn is then recorded `interrupted`. Omit to wait indefinitely.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
     },
     /// Annotate a session: record an attributed, durable §0 comment WITHOUT
     /// driving the agent (the async, keyboard-free "chime in" — distinct from

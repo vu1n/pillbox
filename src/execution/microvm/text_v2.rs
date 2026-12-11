@@ -18,12 +18,12 @@ use crate::execution::microvm::text::{
 use crate::execution::opencode::{self, Plan};
 use crate::execution::pi_text::{self, PiHarness, Selection};
 use crate::execution::protocol;
-use crate::execution::store::OwnedInvocation;
 use crate::execution::usage::TurnUsage;
 use crate::execution::TeardownUnconfirmed;
 use crate::execution::{
     EvidenceRef, HarnessTransport, ModelProfile, SessionIdentity, TextOutputFormat,
 };
+use crate::invocation::OwnedInvocation;
 use crate::pillbox::Pillbox;
 
 pub(crate) const CONTRACT_VERSION: &str = "pillbox.text/2";
@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn an_unrunnable_harness_seals_a_free_text_free_failure() {
-        use crate::execution::store::{Claim, InvocationStore};
+        use crate::invocation::{Claim, InvocationStore};
         let temp = tempfile::tempdir().unwrap();
         let pb = Pillbox {
             scope: crate::pillbox::Scope::Global,
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn unservable_claude_model_is_rejected_at_resolve_before_image_or_credentials() {
-        use crate::execution::store::{Claim, InvocationStore};
+        use crate::invocation::{Claim, InvocationStore};
         let temp = tempfile::tempdir().unwrap();
         let pb = Pillbox {
             scope: crate::pillbox::Scope::Global,

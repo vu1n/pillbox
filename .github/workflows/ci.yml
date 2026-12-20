@@ -99,7 +99,7 @@ jobs:
   # libkrun`. Runs on macOS because the libkrun backend is macOS-only today (it
   # uses APFS `clonefile`, and the egress stack needs libkrun's brew build; the
   # from-source Linux build is missing `krun_add_net_unixstream`). brew supplies
-  # libkrun + libkrunfw from the `libkrun/krun` tap and build.rs finds them at
+  # libkrun + libkrunfw from Homebrew core and build.rs finds them at
   # /opt/homebrew/lib. No VM boots here — GitHub macOS runners can't nest HVF —
   # so this is build + link + non-VM unit tests; the VM-boot smoke stays a local
   # gate (scripts/smoke/libkrun.sh). The Linux path (cheap-KVM, CI VM-boot) is a
@@ -117,20 +117,21 @@ jobs:
         with:
           key: libkrun   # distinct from the in-guest-build `test` job's artifacts
       - name: Install libkrun
-        # Homebrew now gates third-party taps behind HOMEBREW_REQUIRE_TAP_TRUST
-        # (set on the runner image) — `brew install` refuses an untapped-trust
-        # formula ("Refusing to load formula … from untrusted tap"). `brew trust`
-        # the tap between tap+install; non-interactive + forward-compatible for
-        # when tap-trust becomes the Homebrew default.
         run: |
-          brew tap libkrun/krun
-          brew trust libkrun/krun
-          # The tap currently infers libkrunfw's version as `64` from its
-          # `aarch64` source URL, so its generated bottle URL does not match the
-          # published 5.5.0 asset. Build that one formula from its verified
-          # prebuilt source tarball, then install libkrun's normal bottle.
-          brew install --build-from-source libkrunfw
-          brew install libkrun
+          # Use the core bottles rather than rebuilding firmware from a
+          # kernel archive that is rate-limited on GitHub-hosted runners.
+          brew install --force-bottle homebrew/core/libkrunfw homebrew/core/libkrun
+          brew list --versions libkrunfw libkrun
+          brew info --json=v2 libkrunfw libkrun | python3 -c '
+          import json, sys
+          formulae = json.load(sys.stdin)["formulae"]
+          for formula in formulae:
+              assert formula["tap"] == "homebrew/core", formula["full_name"]
+              installed = formula["installed"]
+              assert installed and all(keg["poured_from_bottle"] for keg in installed), formula["full_name"]
+          '
+          # Check the export used by the egress backend before compiling.
+          nm -gU "$(brew --prefix)/lib/libkrun.dylib" | grep ' _krun_add_net_unixstream$'
       - name: Clippy (libkrun)
         run: cargo clippy --all-targets --features libkrun -- -D warnings
       - name: Test (libkrun)

@@ -115,7 +115,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 # @anthropic-ai/claude-code npm package, so Renovate tracks that as the
 # source of truth (the version string is passed to install.sh below).
 # renovate: datasource=npm depName=@anthropic-ai/claude-code
-ARG CLAUDE_VERSION=2.1.357
+ARG CLAUDE_VERSION=2.1.358
 # renovate: datasource=github-releases depName=openai/codex extractVersion=^rust-v(?<version>.*)$
 ARG CODEX_VERSION=0.180.0
 # OpenCode 2 ships as a new npm package (`@opencode/cli`); `opencode-ai` stays
@@ -133,7 +133,7 @@ ARG CURSOR_AGENT_VERSION=2026.12.23-045d656
 # (e.g. 0.0.1782062050-gbe2b79), which Renovate's semver matcher can't
 # compare. Pinned anyway for a deterministic layer cache; bump by hand
 # (`npm view @ampcode/cli version`) when you want a newer amp.
-ARG AMP_VERSION=0.0.1798041645-g10a51e
+ARG AMP_VERSION=0.0.1798156857-g9662e6
 
 RUN npm install -g \
 		@ampcode/cli@${AMP_VERSION} \

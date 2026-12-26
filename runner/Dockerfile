@@ -123,7 +123,7 @@ ARG CODEX_VERSION=0.180.0
 # renovate: datasource=npm depName=@opencode/cli
 ARG OPENCODE_VERSION=2.6.7
 # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
-ARG PI_VERSION=1.11.0
+ARG PI_VERSION=1.12.0
 # Prime publishes a stable channel and checksummed native release archives.
 ARG PRIME_AGENT_VERSION=0.10.10
 # Cursor Agent CLI — no Renovate datasource; lab version string from
@@ -133,7 +133,7 @@ ARG CURSOR_AGENT_VERSION=2026.12.23-045d656
 # (e.g. 0.0.1782062050-gbe2b79), which Renovate's semver matcher can't
 # compare. Pinned anyway for a deterministic layer cache; bump by hand
 # (`npm view @ampcode/cli version`) when you want a newer amp.
-ARG AMP_VERSION=0.0.1798156857-g9662e6
+ARG AMP_VERSION=0.0.1798243262-g8aed29
 
 RUN npm install -g \
 		@ampcode/cli@${AMP_VERSION} \

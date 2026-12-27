@@ -41,7 +41,7 @@
 # (`pillbox pty-host`) and the in-sandbox emitter / `session done` wrapper
 # all run *inside* the sandbox, matching what the e2b/ssh backends already
 # assume. Same glibc (bookworm) as the runtime stage below.
-FROM rust:1-bookworm AS pillbox-build
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS pillbox-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

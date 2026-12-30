@@ -121,19 +121,19 @@ ARG CODEX_VERSION=0.180.0
 # OpenCode 2 ships as a new npm package (`@opencode/cli`); `opencode-ai` stays
 # on the 1.x line. Pillbox's local server adapter targets the 2.x server API.
 # renovate: datasource=npm depName=@opencode/cli
-ARG OPENCODE_VERSION=2.6.7
+ARG OPENCODE_VERSION=2.7.0
 # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
 ARG PI_VERSION=1.12.0
 # Prime publishes a stable channel and checksummed native release archives.
 ARG PRIME_AGENT_VERSION=0.10.10
 # Cursor Agent CLI — no Renovate datasource; lab version string from
 # downloads.cursor.com/lab/<ver>/linux/<arch>/agent-cli-package.tar.gz
-ARG CURSOR_AGENT_VERSION=2026.12.23-045d656
+ARG CURSOR_AGENT_VERSION=2026.12.29-c9d2c23
 # amp has no Renovate-trackable pin: its publish scheme is timestamp+sha
 # (e.g. 0.0.1782062050-gbe2b79), which Renovate's semver matcher can't
 # compare. Pinned anyway for a deterministic layer cache; bump by hand
 # (`npm view @ampcode/cli version`) when you want a newer amp.
-ARG AMP_VERSION=0.0.1798502459-gb9954b
+ARG AMP_VERSION=0.0.1798588871-gbf6b7a
 
 RUN npm install -g \
 		@ampcode/cli@${AMP_VERSION} \

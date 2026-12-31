@@ -133,7 +133,7 @@ ARG CURSOR_AGENT_VERSION=2026.12.29-c9d2c23
 # (e.g. 0.0.1782062050-gbe2b79), which Renovate's semver matcher can't
 # compare. Pinned anyway for a deterministic layer cache; bump by hand
 # (`npm view @ampcode/cli version`) when you want a newer amp.
-ARG AMP_VERSION=0.0.1798588871-gbf6b7a
+ARG AMP_VERSION=0.0.1798675260-gbbdf22
 
 RUN npm install -g \
 		@ampcode/cli@${AMP_VERSION} \
